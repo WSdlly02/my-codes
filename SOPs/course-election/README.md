@@ -51,6 +51,10 @@ DEEPSEEK_API_KEY=你的DeepSeek密钥
 
 登录时服务会重新读取凭据。学号和密码来自文件，服务环境中的 `TOTP_BASE32` 和 `DEEPSEEK_API_KEY` 优先于文件中的同名值。当前登录流程将验证码图片交给 DeepSeek 识别。GUI 只发送登录指令。
 
+登录从教务入口开始，可以直达 CAS，也可以经过学校网关再回到 CAS。无需配置中间地址或 `service` 参数。登录组件最多跟随 20 次 HTTP 重定向，每次都用 GET，不转发表单内容。只访问 HTTPS 地址，校内 HTTP 回调自动升级为 HTTPS。含 `ticket` 的地址限学校域名和标准 HTTPS 端口。
+
+填写密码和动态口令前，组件会校验页面和表单提交目标均为 `https://sso.shmtu.edu.cn/cas/login`，并检查 POST 方法、认证步骤及 `execution` 字段。回调完成后，服务会单独访问选课通道验证会话。只有验证成功才保存教务 Cookie。登录时用到的网关和 CAS Cookie 只保留在内存中。
+
 点击窗口右上角可查看数据目录、上次登录和首次发现登录失效的时间、服务使用的轮次及名额读取状态。显示离线时，先核对两个进程的数据目录。客户端会自动重连。从桌面菜单启动时，默认数据目录取决于桌面环境。需要指定目录时请使用上面的终端启动方式。
 
 ## 使用
@@ -97,7 +101,8 @@ Cargo 虚拟工作区统一管理版本、公共依赖、构建配置和锁文�
 | --- | --- |
 | [course-election](crates/course-election/src/) | GPUI 视图、离线目录、表单校验、学期推算和本地 HTTP 客户端 |
 | [course-election-core](crates/course-election-core/src/) | 共享协议、课程模型、名额计算、缓存读写和时间工具 |
-| [course-electiond](crates/course-electiond/src/) | 凭据、认证、会话持久化、教务请求与任务执行 |
+| [course-election-login](crates/course-election-login/src/) | 凭据解析、登录跳转、CAS 表单、验证码和多因素认证 |
+| [course-electiond](crates/course-electiond/src/) | 凭据路径、登录触发、教务会话验证与持久化、教务请求和任务执行 |
 
 GUI 通过 Unix socket 连接服务，每 2 秒查询一次本地状态、任务和日志。读取缓存、等待 HTTP 响应和写出 HTML 均在界面线程之外完成。浏览其他轮次的缓存只影响当前窗口。提交任务时，GUI 会带上确认时的轮次 ID。如果其他客户端已切换服务轮次，服务将拒绝登记该任务。
 
@@ -123,4 +128,10 @@ python3 tests/daemon_path.py
 ```bash
 COURSE_ELECTIOND_BIN=./result/bin/course-electiond python3 tests/cas_login.py
 COURSE_ELECTIOND_BIN=./result/bin/course-electiond python3 tests/daemon_path.py
+```
+
+遇到学校登录路径变化时，可单独检查当前公开入口。此命令会联网跟随跳转并解析账号密码表单，不读取凭据、不提交表单，也不调用 DeepSeek。
+
+```bash
+cargo test --locked -p course-election-login live_login_form -- --ignored
 ```

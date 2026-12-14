@@ -6,7 +6,7 @@
 use super::{Context, Journal, Login};
 use crate::{
     http::{self, Session},
-    login, parser, session_cache,
+    parser, session_cache,
 };
 use anyhow::{Context as _, Result, anyhow};
 use course_election_core::{
@@ -244,9 +244,9 @@ impl Actor {
         match maintenance {
             Maintenance::Login {} => {
                 // Bad local configuration must leave the running session intact.
-                let credentials = login::Credentials::read(&self.credentials)?;
+                let credentials = course_election_login::Credentials::read(&self.credentials)?;
                 self.clear_session()?;
-                self.session = login::login(credentials).await?;
+                self.session = Session::login(credentials).await?;
                 let at = now_ms();
                 self.journal.lock().unwrap().login.at_ms = Some(at);
                 if let Err(e) = session_cache::save_login_time(at) {

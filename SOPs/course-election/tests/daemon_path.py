@@ -44,7 +44,9 @@ class Reply(http.server.BaseHTTPRequestHandler):
             data = fixture.page(str(server.token)) + '<script>var electedIds={};electedIds["l105"]=true;</script>'
         elif server.login_lost and ("queryStdCount" in url.path or "batchOperator" in url.path):
             self.send_response(302)
-            self.send_header("Location", "https://sso.shmtu.edu.cn/cas/login?service=fixture")
+            location = ("https://ng.shmtu.edu.cn/wengine-auth/login?from=fixture"
+                        if "queryStdCount" in url.path else "https://sso.shmtu.edu.cn/cas/login?service=fixture")
+            self.send_header("Location", location)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -197,7 +199,7 @@ def main():
                 maintain("logout")
                 maintain("use_profile", id="3113")
 
-                # Repeated CAS redirects while polling are reported once per session.
+                # Repeated gateway redirects while polling are reported once per session.
                 e = watch(109)
                 proxy.login_lost = True
                 until(lambda: rpc({"command": "status"})["login_lost_at_ms"] is not None)

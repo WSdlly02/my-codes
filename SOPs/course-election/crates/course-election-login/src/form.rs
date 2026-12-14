@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use reqwest::Url;
 use scraper::{Html, Selector};
 use std::{
@@ -20,7 +20,22 @@ pub(super) struct LoginForm {
     pub(super) action: Url,
     pub(super) fields: BTreeMap<String, String>,
 }
+
+fn is_cas_login(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some(super::CAS_HOST)
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/cas/login"
+}
+
 pub(super) fn parse_form(page_url: &Url, html: &str) -> Result<LoginForm> {
+    ensure!(
+        is_cas_login(page_url),
+        "登录表单页面与预期 CAS 地址不符: {}",
+        super::safe_url(page_url)
+    );
     let page = Html::parse_document(html);
     let forms = Selector::parse("form").expect("constant selector");
     let inputs = Selector::parse("input[name]").expect("constant selector");
@@ -65,12 +80,19 @@ pub(super) fn parse_form(page_url: &Url, html: &str) -> Result<LoginForm> {
         let action = page_url
             .join(form.value().attr("action").unwrap_or(""))
             .map_err(|_| anyhow!("CAS form action"))?;
-        if action.as_str() != "https://sso.shmtu.edu.cn/cas/login" {
-            return Err(anyhow!("unexpected CAS form action"));
-        }
-        if !fields.contains_key("execution") {
-            return Err(anyhow!("CAS execution field missing"));
-        }
+        ensure!(is_cas_login(&action), "CAS 表单提交地址异常");
+        ensure!(
+            form.value()
+                .attr("method")
+                .is_some_and(|v| v.eq_ignore_ascii_case("post")),
+            "CAS 表单未使用 POST"
+        );
+        ensure!(
+            fields
+                .get("execution")
+                .is_some_and(|s| !s.trim().is_empty()),
+            "CAS execution 字段缺失"
+        );
         return Ok(LoginForm {
             step,
             action,
@@ -137,7 +159,7 @@ pub(super) async fn totp_answer(
 mod tests {
     use super::*;
     fn mfa_fixture() -> serde_json::Value {
-        serde_json::from_str(include_str!("../../../../tests/fixtures/cas-mfa.json")).unwrap()
+        serde_json::from_str(include_str!("../../../tests/fixtures/cas-mfa.json")).unwrap()
     }
 
     #[test]
@@ -166,6 +188,33 @@ mod tests {
                 }
                 LoginStep::Password => {}
             }
+        }
+    }
+
+    #[test]
+    fn only_trusted_post_forms_can_request_secrets() {
+        let fixture = mfa_fixture();
+        let page = fixture["pages"]["password"].as_str().unwrap();
+        let url = Url::parse("https://sso.shmtu.edu.cn/cas/login?service=opaque").unwrap();
+        assert!(parse_form(&url, page).is_ok());
+        let copy = page.replace(
+            "action=\"login\"",
+            "action=\"https://sso.shmtu.edu.cn/cas/login\"",
+        );
+        for origin in [
+            "https://ng.shmtu.edu.cn/cas/login",
+            "https://sso.shmtu.edu.cn:8443/cas/login",
+            "https://sso.shmtu.edu.cn/other",
+            "http://sso.shmtu.edu.cn/cas/login",
+        ] {
+            assert!(parse_form(&Url::parse(origin).unwrap(), &copy).is_err());
+        }
+        for bad in [
+            page.replace("method=\"post\"", "method=\"get\""),
+            page.replace("fixture-password", ""),
+            page.replace("action=\"login\"", "action=\"//relay.example.org/login\""),
+        ] {
+            assert!(parse_form(&url, &bad).is_err());
         }
     }
 

@@ -1,7 +1,6 @@
 mod api;
 mod daemon;
 mod http;
-mod login;
 mod parser;
 mod runtime;
 mod session_cache;

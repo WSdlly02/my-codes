@@ -131,6 +131,6 @@ course_rpc '{"command":"jobs"}'
 
 任务有 `id`、`profile`、`spec` 和 `progress`。`progress.phase` 在运行时为 `waiting` 或 `submitting`，结束时为 `succeeded`、`failed`、`cancelled`、`expired` 或 `unknown`。结束后任务从服务列表移除，之后再按 ID 查询可能得到 409。可查看 `logs` 或同步已选记录。任务 ID 和日志序号都只在本次 daemon 进程内有效。
 
-`status` 不会发请求验证教务会话。`logged_in_at_ms` 是最近一次登录的记录，`login_lost_at_ms` 是随后首次发现 CAS 重定向的时间。`context_ready` 只表示当前轮次的页面已在本地准备好。即使它为 `true`，若 `login_lost_at_ms` 有值也需要重新登录。不同数据目录之间不会协调同一账号的会话。
+`status` 不会发请求验证教务会话。`logged_in_at_ms` 是最近一次登录的记录，`login_lost_at_ms` 是受保护的教务请求首次被重定向到 CAS 或已知网关登录入口的时间。`context_ready` 只表示当前轮次的页面已在本地准备好。即使它为 `true`，若 `login_lost_at_ms` 有值也需要重新登录。不同数据目录之间不会协调同一账号的会话。
 
 请保护数据目录。能访问 socket 的进程可以执行选退课。`cache/runtime/` 权限为 `0700`，同一目录通过进程锁限制为单实例。退出登录清除 Cookie 和登录时间，保留各轮次的快照。请勿分享凭据、缓存或个人课表。

@@ -1,4 +1,4 @@
-pub(crate) const BASE_URL: &str = "https://jwxt.shmtu.edu.cn/shmtu";
+pub(crate) use course_election_login::JWXT_BASE as BASE_URL;
 pub(crate) const RETRY_ATTEMPTS: usize = 3;
 pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 10;
 

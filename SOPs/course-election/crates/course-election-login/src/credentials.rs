@@ -2,7 +2,7 @@ use anyhow::{Context, Result, anyhow};
 use std::path::Path;
 
 // Daemon-only. Do not derive Debug or Serialize for secrets.
-pub(crate) struct Credentials {
+pub struct Credentials {
     pub(super) username: String,
     pub(super) password: String,
     pub(super) totp_base32: String,
@@ -10,7 +10,7 @@ pub(crate) struct Credentials {
 }
 
 impl Credentials {
-    pub(crate) fn read(path: &Path) -> Result<Self> {
+    pub fn read(path: &Path) -> Result<Self> {
         let pairs = dotenvy::from_path_iter(path)
             .with_context(|| format!("读取凭据文件 {} 失败", path.display()))?;
         let mut username = None;

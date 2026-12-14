@@ -1236,17 +1236,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "course-election-login"
+version = "4.0.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "chrono",
+ "dotenvy",
+ "reqwest",
+ "scraper",
+ "serde",
+ "serde_json",
+ "tokio",
+ "totp-rs",
+]
+
+[[package]]
 name = "course-electiond"
 version = "4.0.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64",
  "chrono",
  "chrono-tz",
  "clap",
  "course-election-core",
- "dotenvy",
+ "course-election-login",
  "humantime",
  "regex",
  "reqwest",
@@ -1255,7 +1270,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
- "totp-rs",
  "tracing",
  "tracing-subscriber",
 ]

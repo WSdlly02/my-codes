@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::login::CAS_HOST;
 use crate::parser::{
     build_lesson_count_snapshot, build_lesson_mapping_cache, parse_channels, parse_count_payload,
     parse_elec_session_time, parse_elected_ids, parse_lesson_payload, parse_unique_std_id,
@@ -26,6 +25,7 @@ use course_election_core::cache::{
 use course_election_core::model::{
     ChannelCache, ChannelEntry, Lesson, LessonCount, LessonCountSnapshot, LessonMappingCache,
 };
+use course_election_login::{Credentials, is_login_redirect};
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:154.0) Gecko/20100101 Firefox/154.0";
 
@@ -99,7 +99,7 @@ impl PersistedCookieJar {
                 cookie
                     .domain
                     .trim_start_matches('.')
-                    .ends_with("jwxt.shmtu.edu.cn")
+                    .eq_ignore_ascii_case("jwxt.shmtu.edu.cn")
             })
             .cloned()
             .collect()
@@ -110,6 +110,10 @@ impl CookieStore for PersistedCookieJar {
     fn set_cookies(&self, headers: &mut dyn Iterator<Item = &HeaderValue>, url: &Url) {
         let headers = headers.cloned().collect::<Vec<_>>();
         self.inner.set_cookies(&mut headers.iter(), url);
+        // The in-memory jar enforces cookie scope. Only JWXT may write its disk snapshot.
+        if url.host_str() != Some("jwxt.shmtu.edu.cn") {
+            return;
+        }
         for header in headers {
             if let Ok(value) = header.to_str()
                 && let Some(update) = parse_set_cookie(value, url)
@@ -142,7 +146,36 @@ pub(crate) struct Session {
 impl Session {
     pub(crate) fn new(cookies: Vec<SavedCookie>) -> Result<Self> {
         let jar = Arc::new(PersistedCookieJar::new(&cookies)?);
-        let client = Client::builder()
+        let client = Self::client_builder(jar.clone())
+            .build()
+            .context("构建 HTTP 客户端失败")?;
+        Ok(Self {
+            client,
+            jar,
+            election: None,
+        })
+    }
+
+    pub(crate) async fn login(credentials: Credentials) -> Result<Self> {
+        let jar = Arc::new(PersistedCookieJar::new(&[])?);
+        let client =
+            course_election_login::authenticate(credentials, Self::client_builder(jar.clone()))
+                .await?;
+        let session = Self {
+            client,
+            jar,
+            election: None,
+        };
+        session
+            .verify_login()
+            .await
+            .context("教务系统登录态验证失败")?;
+        session.persist_cookies()?;
+        Ok(session)
+    }
+
+    fn client_builder(jar: Arc<PersistedCookieJar>) -> reqwest::ClientBuilder {
+        Client::builder()
             .user_agent(USER_AGENT)
             .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
             .connect_timeout(Duration::from_secs(5))
@@ -154,14 +187,7 @@ impl Session {
             .http2_keep_alive_timeout(Duration::from_secs(5))
             .http2_keep_alive_while_idle(true)
             .redirect(reqwest::redirect::Policy::none())
-            .cookie_provider(jar.clone())
-            .build()
-            .context("构建 HTTP 客户端失败")?;
-        Ok(Self {
-            client,
-            jar,
-            election: None,
-        })
+            .cookie_provider(jar)
     }
 
     pub(crate) fn empty() -> Result<Self> {
@@ -184,22 +210,31 @@ impl Session {
         save_cookies(cookies)
     }
 
-    pub(crate) async fn is_session_valid(&self) -> bool {
-        match self
+    // Probe a protected page directly, without following another authentication cycle.
+    // A successful login need not have any open election rounds.
+    async fn verify_login(&self) -> Result<()> {
+        let response = self
             .get_with_retry(
                 &format!("{BASE_URL}/stdElectCourse.action"),
                 HeaderMap::new(),
                 None,
             )
-            .await
-        {
-            Ok(response) => {
-                let valid = response.status() == StatusCode::OK;
-                response.bytes().await.ok();
-                valid
-            }
-            Err(_) => false,
+            .await?;
+        reject_redirect(&response, "访问选课通道")?;
+        if response.status() != StatusCode::OK {
+            bail!("选课通道返回 HTTP {}", response.status());
         }
+        let body = response.text().await?;
+        let password =
+            scraper::Selector::parse("form input[type=password]").expect("constant selector");
+        if scraper::Html::parse_document(&body)
+            .select(&password)
+            .next()
+            .is_some()
+        {
+            bail!("选课通道仍返回密码表单");
+        }
+        Ok(())
     }
 
     pub(crate) async fn get_with_retry(
@@ -640,7 +675,7 @@ async fn fetch_class_schedule_table_html(
         .context("读取课表详情失败")
 }
 
-/// A request was redirected to the CAS login page: the login is gone.
+/// A protected request returned to CAS or the authentication gateway.
 #[derive(Debug)]
 pub(crate) struct LoginLost;
 
@@ -670,7 +705,7 @@ fn reject_redirect(response: &Response, operation: &str) -> Result<()> {
 fn redirect_error(operation: &str, location: Option<&str>) -> anyhow::Error {
     let to_login = location
         .and_then(|location| Url::parse(location).ok())
-        .is_some_and(|url| url.host_str() == Some(CAS_HOST));
+        .is_some_and(|url| is_login_redirect(&url));
     if to_login {
         anyhow::Error::new(LoginLost).context(format!("{operation}失败"))
     } else {
@@ -764,13 +799,16 @@ fn cookie_header_value(cookie: &SavedCookie) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{login_lost, parse_set_cookie, redirect_error};
+    use super::{Session, login_lost, parse_set_cookie, redirect_error};
+    use course_election_login::Credentials;
     use reqwest::Url;
 
     #[test]
     fn only_redirects_to_a_login_page_mean_the_login_is_lost() {
         let cas = "https://sso.shmtu.edu.cn/cas/login?service=x";
         assert!(login_lost(&redirect_error("选课提交", Some(cas))));
+        let gateway = "https://ng.shmtu.edu.cn/wengine-auth/login?from=x";
+        assert!(login_lost(&redirect_error("名额查询", Some(gateway))));
         assert!(!login_lost(&redirect_error(
             "名额查询",
             Some("/shmtu/home.action")
@@ -789,5 +827,27 @@ mod tests {
         assert_eq!(cookie.domain, "jwxt.shmtu.edu.cn");
         assert_eq!(cookie.path, "/shmtu");
         assert!(cookie.http_only);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a real credentials file and isolated working directory"]
+    async fn live_cas_login_and_cookie_restore() {
+        let path = std::env::var_os("COURSE_ELECTION_TEST_CREDENTIALS").unwrap();
+        let session = Session::login(Credentials::read(std::path::Path::new(&path)).unwrap())
+            .await
+            .unwrap();
+        assert!(session.cookies().iter().any(|c| c.name == "JSESSIONID"));
+        let saved = crate::session_cache::load_saved_cookies().unwrap();
+        assert!(
+            saved
+                .cookies
+                .iter()
+                .all(|c| c.domain.trim_start_matches('.') == "jwxt.shmtu.edu.cn")
+        );
+        Session::new(saved.cookies)
+            .unwrap()
+            .verify_login()
+            .await
+            .unwrap();
     }
 }
