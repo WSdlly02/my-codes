@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """【方式二】直接给学号查个人课表 —— 不访问"课表入口页"
 
-这是访问真实教务系统的手动脚本。与 course-election schedule 的流程对比如下。
+这是访问真实教务系统的手动脚本。可与图形客户端的「导出教务课表」流程对照。
 
   方式一（二进制）:
       GET  课表入口页 courseTableForStd.action

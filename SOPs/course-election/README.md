@@ -1,16 +1,38 @@
-# course-election
+# 海大选课 · course-election
 
-上海海事大学选课与课表工具，仅支持类 Unix 系统。前台进程 `course-electiond` 管理凭据、教务会话和选退课任务。`course-election` 负责查询本地缓存、发送指令和展示结果。
+上海海事大学选课与课表工具。**`course-election` 是 GPUI 桌面客户端**，用于浏览课程、查看周课表和管理任务。`course-electiond` 持有凭据和教务会话，负责同步、定时提交与空位监控。关闭窗口不会停止服务或取消任务。
 
-## 快速开始
+4.0 移除了原有 CLI 子命令。脚本和其他 agent 可以用 [curl 调用 daemon 的 HTTP 接口](docs/http-api.md)。升级时请一起更新两个程序并重启服务。Cargo 和 Nix 都不会更新工作目录里以前手工复制的二进制文件。
 
-在工作区根目录构建两个程序。升级时请一起更新 CLI 和 daemon，并重启 daemon。新版把 `--credentials` 移到了 daemon，旧版 CLI 的登录请求与新版协议不兼容。Cargo 只更新 `target/` 下的文件。
+## 构建
+
+在 `SOPs/course-election` 目录执行。Linux 桌面支持 Wayland 和 X11。需要可用的图形驱动和中文字体，界面优先使用更纱黑体 UI SC。
+
+### NixOS
+
+[包定义](../../Nix/pkgs/course-election.nix) 同时安装两个程序、应用菜单入口和图标。在当前工作树直接构建，使用本机的 `<nixpkgs>`。
+
+```bash
+nix-build --expr 'let pkgs = import <nixpkgs> {}; in (import ../../Nix/pkgs { inherit pkgs; }).course-election'
+bin="$PWD/result/bin"
+```
+
+仓库根 flake 也导出了这个包。新增源码和包定义已纳入 Git 后，可改用 `nix build "$MY_CODES#course-election"`，输出目录同上。无需把凭据和课程缓存放入 Nix store。
+
+### Cargo
+
+GUI 需要 Rust 1.100 或更新版本。Linux 上需准备 C 编译工具、pkg-config、Fontconfig、FreeType、XCB 和 xkbcommon 开发库，以及 Wayland、Vulkan 或 OpenGL 运行库。只运行 HTTP 服务的机器可以单独构建 `cargo build --release --locked -p course-electiond`，不依赖 GPUI。
 
 ```bash
 cargo build --release --locked --workspace --bins
+bin="$PWD/target/release"
 ```
 
-在 daemon 的启动目录准备 `.env`，限制为本人可读写。用户名和密码从文件读取，daemon 进程环境中的 `TOTP_BASE32`、`DEEPSEEK_API_KEY` 优先于文件中的同名值。
+## 启动
+
+1. 选择一个已有的私有数据目录。两个进程都接受 `--data-dir`，默认使用各自的当前目录。已有的 `cache/` 可继续使用。
+2. 在服务的启动目录准备 `.env` 并执行 `chmod 600 .env`。也可以通过 **daemon 的** `--credentials` 指定其他文件。相对凭据路径以 daemon 的启动目录为准，与数据目录无关。
+3. 在终端启动服务，再在另一个终端打开 GUI。仅浏览本地缓存时可以直接打开 GUI。
 
 ```dotenv
 USERNAME=学号
@@ -19,130 +41,86 @@ TOTP_BASE32=已绑定身份验证器的Base32密钥
 DEEPSEEK_API_KEY=你的DeepSeek密钥
 ```
 
-在终端 A 启动 daemon。数据目录必须已存在。`--credentials` 默认为 `.env`，相对路径按 **daemon 启动目录** 解析，与 `--data-dir` 和 CLI 所在目录无关。所有 watch 共用 `--poll` 间隔，默认 5 秒，最短 1 秒。
-
 ```bash
-./target/release/course-electiond --data-dir "$PWD" --credentials "$PWD/.env" --poll 2s
+# 终端 A，沿用构建步骤中的 bin。此例把当前目录作为数据目录。
+"$bin/course-electiond" --data-dir "$PWD" --credentials "$PWD/.env" --poll 5s
+
+# 终端 B，在同一目录设置相同的 bin。Nix 构建也可以直接用 ./result/bin/course-election
+"$bin/course-election" --data-dir "$PWD"
 ```
 
-在终端 B 进入同一目录。CLI 默认使用当前目录作为数据目录，也可以显式指定 `--data-dir`。示例中的轮次和教学班 ID 需按查询结果替换。
+登录时服务会重新读取凭据。学号和密码来自文件，服务环境中的 `TOTP_BASE32` 和 `DEEPSEEK_API_KEY` 优先于文件中的同名值。当前登录流程将验证码图片交给 DeepSeek 识别。GUI 只发送登录指令。
 
-```bash
-ce=./target/release/course-election
-$ce login
-$ce profile list --sync
-$ce profile use 3112
-$ce course sync
-$ce course find 航运
-$ce course selected --sync
-$ce watch 252282 --dry-run --timeout 1m
-$ce job
-```
+点击窗口右上角可查看数据目录、上次登录和首次发现登录失效的时间、服务使用的轮次及名额读取状态。显示离线时，先核对两个进程的数据目录。客户端会自动重连。从桌面菜单启动时，默认数据目录取决于桌面环境。需要指定目录时请使用上面的终端启动方式。
 
-每次 `login` 都会重新读取凭据文件，可以直接更新文件内容。文件缺失、格式错误或缺少必填项时，原会话保留。凭据读取成功后，daemon 会清除旧会话并重新认证，即使认证失败也不会恢复旧会话。
+## 使用
 
-认证时 daemon 将验证码 PNG 发给 DeepSeek 的 `deepseek-flash`，在本地计算返回的算式并生成 TOTP。密码与动态口令只提交给学校 CAS。daemon 跳过信任设备，校验 ticket 回调与本次 service 一致，验证教务会话后保存 Cookie。验证码图片和部分登录错误页会保存到临时目录，权限为 `0600`，路径见 daemon 终端。
+### 找课和选课
 
-## 命令与数据来源
+1. 首次使用时，进入右上角的服务面板并点击「登录教务系统」。上次登录时间只是一条本地记录，不能保证会话仍有效。
+2. 在「课程目录」顶部打开轮次列表，点击「同步轮次」，找到目标后点击「进入」并确认。也可手动输入数字轮次 ID。**浏览缓存**只切换本窗口的视图，**进入轮次**会改变整个服务的选课上下文，旧轮次的等待任务会结束。
+3. 点击「同步课程」获取目录和名额。在「我的课表」或「已选」筛选下点击「同步已选」。这两种快照独立更新，选退课后请同步已选核对实际结果。
+4. 搜索课程名、教师、课程号、课程序号、院系或教学班 ID。空格分开的关键词需要同时匹配。可按星期、余量和已选状态筛选。`#252282` 只查对应教学班 ID，目录缺失时也可按 ID 操作。
+5. 右侧展示教师、学分、名额、上课时间和地点。冲突提示依据**本轮已选快照**，仅当星期、节次和教学周都重叠时提示。无快照、排课不完整或记录已过期时，请到教务系统核对。
 
-所有子命令支持 `--help`。全局选项 `--json` 让 CLI 每行输出一个 JSON 值。
-
-| 命令 | 行为 |
+| 操作 | 行为 |
 | --- | --- |
-| status | daemon 概况：登录时长或失效时间、当前 profile、选课页面、名额读取、运行中意图 |
-| login / logout | 由 daemon 读取凭据并登录，或清除本地登录状态。重新认证和退出都会结束原轮次的等待任务 |
-| profile list [--sync] | 选课轮次及其 profile ID；默认读缓存，`--sync` 先从服务器同步 |
-| profile use ID | 进入轮次：**实际打开 defaultPage**（即使 ID 相同）取得 token；其他 profile 的意图随之结束 |
-| course sync | 下载当前 profile 的课程目录和名额到缓存；会重新打开选课页面 |
-| course find [名称] [--id ID\|--code CODE] [--selected] [--profile ID] | 按名称、教学班 ID、课程号或课序号查询缓存，`--selected` 需已选快照。省略 `--profile` 需 daemon 提供当前轮次，不访问教务网站 |
-| course selected [--sync] [--profile ID] | 默认读已选缓存；省略 `--profile` 需 daemon 提供当前轮次，只有 `--sync` 会访问教务网站 |
-| fire 课程 [--at 时刻] [--attempts 1] [--interval 500ms] [--wait] | 到点（缺省立即）直接提交选课，不看名额；`--at` 接受 `13:00`（今天）或 RFC 3339，提前 5 秒预热 |
-| drop 课程 （选项同 fire） | 同 fire，提交退课 |
-| watch 课程 [--timeout 30m] [--dry-run] [--wait] | 捡漏：名额读取出现空位才提交选课；`--timeout 0s` 不设截止，dry-run 只记录机会 |
-| job [ID] | 列出全部运行中的意图，或查看一个 |
-| job wait ID | 等待意图结束；Ctrl-C 只停止等待 |
-| job cancel ID | 停止意图的等待；已交给执行器的提交仍会完成并记录。这不是退课 |
-| logs [--follow] | daemon 内存日志（512 条），含每个意图的最终结果 |
-| schedule [--semester ID] [--output FILE] | 导出课表 HTML；学期缺省按当前日期推算 |
+| 选课、退课 | 确认后按设定提交。时间留空表示立即提交，`13:00`、`13:00:05` 表示北京时间当天，跨天可用带时区的 RFC 3339 时间。默认尝试一次。 |
+| 监控空位 | 默认仅观察 30 分钟。取消「仅观察」并确认后，发现空位会自动选课。`0s` 表示不限时。所有监控共用服务的 `--poll` 间隔，默认 5 秒，最短 1 秒。 |
+| 停止等待 | 取消尚未触发的任务和后续重试。已交给执行器的请求仍会完成。不会撤销已选课程。 |
+| 结果未知 | 请求可能已经执行，服务不会自动重发。请先同步已选记录，再决定下一步。 |
 
-查询课程名支持模糊匹配。选退课和监控使用 lessonID，也接受目录缓存中能唯一匹配的完整课程名。一个轮次的同一教学班只能有一个运行中任务。
+「任务中心」展示服务的运行中任务及本窗口收到的最近 100 条结果。「运行日志」保留本次服务启动以来的最近 512 条事件。退出登录、重新认证或切换轮次会影响所有连接到该服务的客户端。在服务终端按 Ctrl+C 或发送 SIGTERM 会取消等待，并等已交出的请求收尾。重启后服务会尝试恢复 Cookie，轮次和任务需重新设置。
 
-### 离线查询
+### 查看与导出课表
 
-`profile list` 默认读轮次缓存。`course find` 和 `course selected` 默认读对应轮次的快照，省略 `--profile` 时只通过本机 socket 获取当前轮次。显式指定后可以在 daemon 停止时查询。缺少缓存会报错。
+- 「我的课表」按节次和星期排列本轮已选课程。可切换教学周，点击课程返回目录查看详情。没有时间安排的课程在表格下方单列。已选教学班在目录中缺失时，仍会列出 ID，并暂停显示学分合计。请先同步课程补全资料。
+- 「导出教务课表」通过登录会话单独获取教务系统的 HTML，无需进入轮次。**学期 ID** 与**轮次 ID** 相互独立。可直接编辑学期 ID，默认采用 `COURSE_ELECTION_SEMESTER_ID`，未设置时按北京时间推算。
+- 可用系统文件选择器或手输路径。留空时保存为数据目录中的 `class-schedule-<学期ID>.html`，相对路径从数据目录起算。导出不会覆盖已有文件。需要 ICS 时可将 HTML 交给相邻的 [course-schedule-conversion](../course-schedule-conversion/)。
 
-```bash
-$ce course find 航运 --profile 3112
-$ce course selected --profile 3112
-```
+### 键盘操作
 
-`course sync` 更新课程目录和名额，读取名额失败时可能沿用旧快照。**已选课程单独同步**。提交后需要核对结果时，执行 `course selected --sync`，它只同步当前轮次，不能与 `--profile` 同用。
-
-### 课表导出
-
-`schedule` 复用 daemon 的登录会话，无需进入选课轮次。学期 ID 与选课轮次 ID 相互独立。CLI 依次采用 `--semester`、环境变量 `COURSE_ELECTION_SEMESTER_ID`、按北京时间推算的学期。默认输出到数据目录下的 `class-schedule-<学期ID>.html`，相对输出路径也以数据目录为准。需要 ICS 时可将 HTML 交给相邻的 [course-schedule-conversion](../course-schedule-conversion/)。
-
-```bash
-$ce schedule --semester 415 --output schedule.html
-```
-
-### 提交与取消
-
-下列命令会实际选课或退课。短时间格式按北京时间当天解释，跨天请写完整 RFC 3339 时间。定时精度取决于本机时钟、连接状态和执行器队列。
-
-```bash
-$ce fire 252279 --at 13:00 --attempts 3 --wait
-$ce watch 252282 --timeout 30m
-$ce drop 252279 --wait
-```
-
-- 任务被接受后，CLI 默认立即返回。加 `--wait` 或执行 `job wait ID` 可等待结果，只有成功时退出码为 0。Ctrl-C 仅停止客户端等待。
-- `job cancel ID` 取消任务的等待和后续重试。已交给执行器的请求会继续处理并记录结果。
-- 服务器明确拒绝或确认未发出请求时可以重试。HTTP 错误、断连或无法识别的提交响应会结束任务，记为 `unknown`，不会自动重发。请先同步已选课程核对结果。
-- 任务和最近 512 条日志只存在于内存。任务结束后从 `job` 列表移除，结果可查 `logs`。在 daemon 终端按 Ctrl-C 或发送 SIGTERM 会取消等待，并等已交付的提交收尾。重启会尝试恢复 Cookie，仍需重新进入轮次并下达任务。
+| 快捷键 | 功能 |
+| --- | --- |
+| Ctrl+1 / 2 / 3 / 4 | 课程目录、我的课表、任务中心、运行日志 |
+| Ctrl+F、↑ / ↓ | 聚焦课程搜索、切换当前教学班 |
+| Ctrl+R | 重读本地缓存和服务状态，不向教务系统发起同步 |
+| Tab / Shift+Tab | 向后或向前移动焦点 |
+| Esc | 关闭对话框，在目录中清除筛选 |
+| Ctrl+Q | 关闭客户端 |
 
 ## 工作区与运行时
 
-根目录为 Cargo 虚拟工作区，统一管理版本、公共依赖、构建配置和锁文件。可用 `cargo build -p course-election` 单独构建 CLI。
+Cargo 虚拟工作区统一管理版本、公共依赖、构建配置和锁文件。
 
 | 成员 | 职责 |
 | --- | --- |
-| [course-election](crates/course-election/src/) | 命令解析、离线查询、学期推算、RPC 与结果展示 |
-| [course-election-core](crates/course-election-core/src/) | IPC 协议、课程模型、缓存读写和时间工具 |
-| [course-electiond](crates/course-electiond/src/) | 凭据、认证、会话持久化、教务请求与任务运行时 |
+| [course-election](crates/course-election/src/) | GPUI 视图、离线目录、表单校验、学期推算和本地 HTTP 客户端 |
+| [course-election-core](crates/course-election-core/src/) | 共享协议、课程模型、名额计算、缓存读写和时间工具 |
+| [course-electiond](crates/course-electiond/src/) | 凭据、认证、会话持久化、教务请求与任务执行 |
 
-CLI 和 daemon 都依赖 core。两者通过 `cache/runtime/daemon.sock` 上的 HTTP `POST /v1/command` 通信。登录请求只含 `{"command":"maintenance","op":"login"}`，协议见 [protocol.rs](crates/course-election-core/src/protocol.rs)。能访问 socket 的进程可以执行选退课，请保护数据目录。`cache/runtime/` 权限为 `0700`，进程锁限制每个数据目录只运行一个实例。
+GUI 通过 Unix socket 连接服务，每 2 秒查询一次本地状态、任务和日志。读取缓存、等待 HTTP 响应和写出 HTML 均在界面线程之外完成。浏览其他轮次的缓存只影响当前窗口。提交任务时，GUI 会带上确认时的轮次 ID。如果其他客户端已切换服务轮次，服务将拒绝登记该任务。
 
-```text
-CLI → Unix socket → Runtime → 每个任务独立等待触发 → Executor → Session
-                       │                ↑
-                       └─ 共享名额轮询 ──┘
-```
+[Runtime](crates/course-electiond/src/runtime/mod.rs) 为每个任务创建独立的 [Intent](crates/course-electiond/src/runtime/intent.rs)。定时任务提前 5 秒尝试预热连接。空位监控只响应开始等待后的新读数。所有维护操作和提交经 [Executor](crates/course-electiond/src/runtime/executor.rs) 串行处理，名额读取可与提交并行。排在切换轮次之后的旧轮次提交会在发送前被拒绝。
 
-- [Runtime](crates/course-electiond/src/runtime/mod.rs) 注册运行中任务。仅有 watch 且页面就绪时才轮询名额，通过 watch channel 分发最新读取。watch 只响应开始等待后的新数据，空位按「容量 − 已选 − 保留」计算。
-- [Intent](crates/course-electiond/src/runtime/intent.rs) 等待指定时刻或空位。定时 fire 在目标前 5 秒尝试预热连接，watch 每轮等待前确认页面就绪。切换轮次、退出或重新认证会让失去所属轮次的任务结束。
-- [Executor](crates/course-electiond/src/runtime/executor.rs) 独占 Session，按到达顺序串行处理提交和维护操作。名额读取可与提交并行，切换页面时通过读写锁隔离读取。排在切换操作之后的旧轮次提交会在发送前被拒绝。
-- [Session](crates/course-electiond/src/http.rs) 从 `defaultPage` 的隐藏字段取得 `elecSessionTime`，在同一页面内跨任务复用。退课也依赖页面上下文，时间参数为 `undefined`。`profile use`、`course sync` 和 `course selected --sync` 会重新打开页面。服务端明确提示多页面冲突时，旧页面作废。页面仍有效时触发后只需一次提交，缺失时执行器会先尝试重开。
-
-### 连接与缓存
-
-预热只请求轮次列表入口，避免轮换页面 token。客户端连接池空闲超时为 60 秒，HTTP/2 每 10 秒发送 PING，5 秒无响应时丢弃连接。2026 年 9 月实测中，新连接请求约 63 ms，复用连接约 31 ms，服务端空闲约 65 秒后断开。这些数字仅反映当时的网络环境。页面行为的原始观察见[选课路径实测](docs/selection-path-study-2026-09-22.md)。
-
-`status` 展示本地记录的登录时间和首次发现 CAS 重定向的时间，不主动向学校验证登录态。外部浏览器或其他 daemon 可能使当前页面失效。不同数据目录之间不会协调同一账号的会话。
-
-Cookie、登录时间、轮次、课程目录、名额和已选快照均保存在 `cache/`，JSON 文件通过临时文件原子替换。课程快照按轮次区分，退出登录不会删除它们。请勿提交或分享凭据、缓存和个人课表。
+[Session](crates/course-electiond/src/http.rs) 在同一页面下跨任务复用 `elecSessionTime`。进入轮次、同步课程或同步已选会重新打开页面。预热只请求轮次列表入口。提交遇到明确的多页面冲突时，执行器会令旧页面失效，必要时重新准备。连接池空闲超时 60 秒，HTTP/2 每 10 秒发送 PING，5 秒未响应时丢弃连接。历史网络测量见[选课路径实测](docs/selection-path-study-2026-09-22.md)。
 
 ## 验证
 
-在工作区根目录运行。Python 集成测试依赖 Python 3 和 OpenSSL，使用临时数据目录与本地 TLS 代理模拟学校和 DeepSeek。
+Python 集成测试使用临时目录与本地 TLS 代理模拟学校和 DeepSeek，需要 Python 3 和 OpenSSL。真实账号测试默认跳过。`tests/fetch_student_table_by_id.py` 会访问真实教务系统，不属于下面的离线测试。
 
 ```bash
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
-cargo build --locked --workspace --bins
+cargo build --locked -p course-electiond
 python3 tests/cas_login.py
 python3 tests/daemon_path.py
 ```
 
-`cas_login.py` 验证凭据路径、轮换、环境变量优先级和 MFA 流程。`daemon_path.py` 验证课表导出、离线查询、共享轮询、取消、重试、登录失效和退出清理。Rust 测试使用 Tokio 暂停时钟验证任务时序。真实账号登录测试默认跳过。以上测试不能验证真实学校在高峰期的表现。
+集成测试默认运行 Cargo 的 debug 产物。也可以在 Nix 构建后直接测试打包的服务。
+
+```bash
+COURSE_ELECTIOND_BIN=./result/bin/course-electiond python3 tests/cas_login.py
+COURSE_ELECTIOND_BIN=./result/bin/course-electiond python3 tests/daemon_path.py
+```

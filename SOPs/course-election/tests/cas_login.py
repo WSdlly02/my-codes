@@ -1,4 +1,4 @@
-"""Exercise CLI login, including CAS MFA, against a local TLS proxy after cargo build --bins."""
+"""Exercise daemon login, including CAS MFA, against a local TLS proxy."""
 import json
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
@@ -7,7 +7,7 @@ import tempfile
 from urllib.parse import parse_qs, urlsplit
 
 import fixture
-from daemon_path import ROOT, until
+from fixture import ROOT, until
 
 JWXT = "jwxt.shmtu.edu.cn"
 CAS = "sso.shmtu.edu.cn"
@@ -83,16 +83,19 @@ if __name__ == "__main__":
         env.pop("TOTP_BASE32", None)
         env["TMPDIR"] = directory
         root = Path(directory)
-        daemon_dir, client_dir, data = root / "daemon", root / "client", root / "data"
-        for folder in (daemon_dir, client_dir, data):
+        daemon_dir, data = root / "daemon", root / "data"
+        for folder in (daemon_dir, data):
             folder.mkdir()
         values = "USERNAME=user\nPASSWORD='pass'\nTOTP_BASE32=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\nDEEPSEEK_API_KEY=test-key\n"
-        login = [ROOT / "target/debug/course-election", "--data-dir", data, "login"]
-        client_env = dict(env, DEEPSEEK_API_KEY="wrong-client-key", TOTP_BASE32="invalid")
-        options = dict(cwd=client_dir, env=client_env, stdin=subprocess.DEVNULL, timeout=20)
+        socket_path = data / "cache/runtime/daemon.sock"
+        login = {"command": "maintenance", "op": "login"}
+
+        def status():
+            return fixture.post(socket_path, {"command": "status"})["data"]
+
         try:
             for explicit in (False, True):
-                args = [ROOT / "target/debug/course-electiond", "--data-dir", data]
+                args = [fixture.DAEMON, "--data-dir", data]
                 daemon_env = env.copy()
                 credentials = daemon_dir / (".env" if not explicit else "other.env")
                 content = values
@@ -102,27 +105,20 @@ if __name__ == "__main__":
                     content = values.replace("test-key", "unused").replace("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "invalid")
                 daemon = subprocess.Popen(args, cwd=daemon_dir, env=daemon_env)
                 try:
-                    until((data / "cache/runtime/daemon.sock").exists)
-                    missing = subprocess.run(login, capture_output=True, **options)
-                    assert missing.returncode and credentials.name.encode() in missing.stderr
+                    until(socket_path.exists)
+                    assert credentials.name in fixture.post(socket_path, login, 409)
                     for username in ("user", "rotated"):
                         proxy.username = username
                         credentials.write_text(content.replace("USERNAME=user", "USERNAME=" + username))
-                        subprocess.run(login, check=True, **options)
-
-                    def status():
-                        result = subprocess.run([*login[:-1], "--json", "status"], capture_output=True, check=True, **options)
-                        return json.loads(result.stdout)["data"]
+                        assert fixture.post(socket_path, login) == {"type": "logged_in"}
 
                     before = status()["logged_in_at_ms"]
                     assert before is not None
                     credentials.write_text("USERNAME=user\n")
-                    missing = subprocess.run(login, capture_output=True, **options)
-                    assert missing.returncode and b"PASSWORD" in missing.stderr
+                    assert "PASSWORD" in fixture.post(socket_path, login, 409)
                     assert status()["logged_in_at_ms"] == before
                     credentials.write_text("SECRET VALUE SHOULD NEVER APPEAR\n")
-                    bad = subprocess.run(login, capture_output=True, **options)
-                    assert bad.returncode and b"SECRET VALUE" not in bad.stderr
+                    assert "SECRET VALUE" not in fixture.post(socket_path, login, 409)
                     assert status()["logged_in_at_ms"] == before
                 finally:
                     daemon.terminate()

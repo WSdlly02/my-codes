@@ -88,3 +88,32 @@ fn counts_cache_path(profile_id: &str) -> PathBuf {
 fn selected_cache_path(profile_id: &str) -> PathBuf {
     Path::new(CACHE_DIR).join(format!("selected_{profile_id}.json"))
 }
+
+/// Local catalogs and selected snapshots, newest first. Browsing does not open an election page.
+pub fn cached_profiles() -> Vec<String> {
+    let Ok(entries) = fs::read_dir(CACHE_DIR) else {
+        return vec![];
+    };
+    let mut files = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let (kind, profile) = name.strip_suffix(".json")?.split_once('_')?;
+            if !matches!(kind, "mapping" | "selected")
+                || profile.is_empty()
+                || !profile.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            Some((entry.metadata().ok()?.modified().ok()?, profile.to_owned()))
+        })
+        .collect::<Vec<_>>();
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    let mut ids = vec![];
+    for (_, id) in files {
+        if !ids.contains(&id) {
+            ids.push(id)
+        }
+    }
+    ids
+}

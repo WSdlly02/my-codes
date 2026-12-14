@@ -48,11 +48,9 @@ pub(super) struct Capacity {
 
 impl Capacity {
     fn vacant(&self, lesson: &str) -> bool {
-        self.result.as_ref().is_ok_and(|counts| {
-            counts
-                .get(lesson)
-                .is_some_and(|c| c.limit - c.selected - c.reserved > 0)
-        })
+        self.result
+            .as_ref()
+            .is_ok_and(|counts| counts.get(lesson).is_some_and(|c| c.vacancies() > 0))
     }
 }
 
@@ -83,7 +81,7 @@ struct State {
     intents: BTreeMap<u64, Handle>,
 }
 
-/// The actor and poller record session changes even when the CLI disconnects.
+/// The actor and poller record session changes even when a client disconnects.
 #[derive(Default)]
 struct Journal {
     login: Login,
@@ -162,7 +160,7 @@ impl Runtime {
             tasks: TaskTracker::new(),
         });
         tokio::spawn(runtime.clone().poll_capacity(gate));
-        runtime.log("daemon 已启动；执行 profile use <ID> 进入选课轮次");
+        runtime.log("daemon 已启动；请选择并进入选课轮次");
         Ok(runtime)
     }
 
@@ -206,8 +204,12 @@ impl Runtime {
                     latest: journal.sequence,
                 })
             }
-            Command::Add { spec, wait } => {
-                let (view, progress) = self.add(spec)?;
+            Command::Add {
+                spec,
+                wait,
+                profile,
+            } => {
+                let (view, progress) = self.add(spec, profile.as_deref())?;
                 if wait {
                     return Ok(Response::Job(wait_end(view, progress).await));
                 }
@@ -260,13 +262,25 @@ impl Runtime {
         }
     }
 
-    fn add(self: &Arc<Self>, mut spec: Spec) -> Result<(IntentView, watch::Receiver<Progress>)> {
+    fn add(
+        self: &Arc<Self>,
+        mut spec: Spec,
+        expected: Option<&str>,
+    ) -> Result<(IntentView, watch::Receiver<Progress>)> {
         ensure!(!self.shutdown.is_cancelled(), "正在关停");
         let context = self.context.borrow().clone();
         let profile = context
             .profile
             .filter(|_| context.reader.is_some())
-            .context("请先 profile use <ID> 进入选课轮次")?;
+            .context("请先进入选课轮次")?;
+        ensure!(
+            expected.is_none_or(|id| id == profile),
+            "当前轮次已切换至 {profile}，请核对后重新提交"
+        );
+        ensure!(
+            !spec.lesson.trim().is_empty(),
+            "请指定教学班 ID 或完整课程名"
+        );
         if let Trigger::Fire { attempts, .. } = spec.trigger {
             ensure!(attempts >= 1, "attempts 至少为 1");
         }

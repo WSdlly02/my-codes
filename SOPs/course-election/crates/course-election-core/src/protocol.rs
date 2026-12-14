@@ -4,14 +4,14 @@ use serde::{Deserialize, Serialize};
 pub const RUNTIME_DIR: &str = "cache/runtime";
 pub const SOCKET_FILE: &str = "cache/runtime/daemon.sock";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Spec {
     pub lesson: String,
     #[serde(flatten)]
     pub trigger: Trigger,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Trigger {
     /// Submit at `at_ms` (or right away) regardless of capacity. `select: false` drops.
@@ -60,14 +60,14 @@ impl std::fmt::Display for Phase {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Progress {
     pub phase: Phase,
     pub attempts: u32,
     pub last_result: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IntentView {
     pub id: u64,
     pub profile: String,
@@ -93,6 +93,9 @@ pub enum Command {
     Add {
         spec: Spec,
         wait: bool,
+        /// Reject a stale form if another client changed the active round.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
     /// Stops the intent's waiting; a submission already handed off still completes.
     Cancel {
@@ -143,7 +146,7 @@ impl From<Maintenance> for Command {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Status {
     pub logged_in_at_ms: Option<i64>,
     /// First time a request was redirected to a login page after `logged_in_at_ms`.
@@ -157,7 +160,7 @@ pub struct Status {
     pub intents: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LogEvent {
     pub sequence: u64,
     pub at_ms: i64,

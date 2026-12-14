@@ -1,0 +1,136 @@
+# 通过 Unix socket 操作选课服务
+
+脚本只需要运行中的 `course-electiond` 和支持 Unix socket 的 HTTP 客户端。无须桌面、GPUI 或单独的命令行客户端。协议类型由 [protocol.rs](../crates/course-election-core/src/protocol.rs) 定义。
+
+每个数据目录只有一个服务实例，入口为 `<数据目录>/cache/runtime/daemon.sock`。所有请求都是 `POST /v1/command`，请求体为 JSON。示例中的 `http://localhost` 只提供 HTTP 主机名，实际连接由 `--unix-socket` 指定。
+
+```bash
+# 在 daemon 的数据目录执行。需要支持 --json 的 curl。
+socket="$PWD/cache/runtime/daemon.sock"
+curl -sS --fail-with-body --noproxy '*' --unix-socket "$socket" \
+  --json '{"command":"status"}' http://localhost/v1/command
+```
+
+成功响应的 HTTP 状态码为 200，JSON 外层包含 `type`，有返回内容时另有 `data`。服务拒绝操作时返回 409 和文本错误。请求结构或内容类型错误会返回相应的 4xx。**HTTP 成功不等于选课成功**，还需检查任务的 `progress.phase`。不要给提交请求启用自动重试。
+
+## 建立会话
+
+后面的示例沿用这个 Bash 函数。需要提取单个字段时使用 `jq`。
+
+```bash
+course_rpc() {
+  curl -sS --fail-with-body --noproxy '*' --unix-socket "$socket" \
+    --json "$1" http://localhost/v1/command
+}
+
+course_rpc '{"command":"maintenance","op":"login"}'
+course_rpc '{"command":"maintenance","op":"sync_profiles"}'
+```
+
+`login` 只发送登录信号，daemon 从启动时指定的 `--credentials` 文件及自身环境中读取凭据。不要把密码、TOTP 密钥或 API key 放进 HTTP 请求。成功返回 `{"type":"logged_in"}`。登录会重置旧会话，进入其他轮次会结束旧轮次的等待任务。先检查 `status` 和 `jobs`，避免打断其他客户端的操作。
+
+从 `sync_profiles` 返回数组的 `profileId` 选择轮次。下例的轮次和教学班 ID 都需要换成实际值。
+
+```bash
+course_rpc '{"command":"maintenance","op":"use_profile","id":"3113"}'
+course_rpc '{"command":"maintenance","op":"sync_courses"}'
+course_rpc '{"command":"maintenance","op":"sync_selected"}'
+```
+
+| `maintenance` 的 `op` | 额外字段 | 返回的 `type` 和内容 |
+| --- | --- | --- |
+| `login` / `logout` | 无 | `logged_in` / `logged_out`，无 `data` |
+| `sync_profiles` | 无 | `profiles`，轮次列表 |
+| `use_profile` | `id` 为数字字符串 | `profile_in_use`，包含 `profile` |
+| `sync_courses` | 无 | `courses_synced`，包含教学班数 `courses`、可空的名额记录数 `counts`、是否沿用旧名额 `counts_from_cache` |
+| `sync_selected` | 无 | `selected`，包含 `profile`、`at_ms` 和以教学班 ID 为键的 `selected` 布尔表 |
+| `export_schedule` | `semester` 为学期 ID 字符串 | `schedule`，包含 `semester` 和 `html` |
+
+## 查询课程和课表
+
+目录、名额和已选使用分开的 JSON 快照。同步接口会更新相应文件，查询时可以直接读取，不需要再次访问教务系统，也不必改变服务的当前轮次。JSON 结构见 [model.rs](../crates/course-election-core/src/model.rs)。
+
+```bash
+# 按课程名查询，返回教学班 ID、课程序号、教师和时间地点
+jq '.lessons[] | select(.name | contains("航运")) | {id,no,name,teachers,arrangeInfo}' \
+  cache/mapping_3113.json
+
+# 按课程号或课程序号精确查询，忽略英文字母大小写
+jq --arg code 'FX110650_001' '
+  ($code | ascii_downcase) as $key | .lessons[]
+  | select((.code | ascii_downcase) == $key or (.no | ascii_downcase) == $key)
+  | {id,code,no,name,teachers}' cache/mapping_3113.json
+
+# 列出已选教学班
+jq --slurpfile s cache/selected_3113.json \
+  '.lessons[] | select($s[0].selected[.id|tostring]) | {id,no,name}' cache/mapping_3113.json
+
+# 余量为容量 lc 减去已选 sc 和预留 wc，下限为 0。没有读数时保持 null。
+jq '.counts["252282"] | if . then [0, (.lc - .sc - .wc)] | max else null end' \
+  cache/counts_3113.json
+```
+
+轮次列表在 `cache/channels.json`。个人学期课表使用独立接口，只需已登录，无需 `use_profile`。服务返回 HTML 正文，由调用方决定保存路径。
+
+```bash
+(
+  set -o pipefail
+  set -C
+  umask 077
+  course_rpc '{"command":"maintenance","op":"export_schedule","semester":"415"}' \
+    | jq -erj '.data.html' > class-schedule-415.html
+)
+```
+
+## 监控与提交
+
+`add` 需要 `spec` 和布尔值 `wait`。建议传入预期轮次 `profile`，若已被其他客户端切换，服务会在登记前拒绝。旧脚本省略该字段时仍使用服务当前轮次。`spec.lesson` 可传教学班 ID 字符串，或能在当前目录唯一匹配的完整课程名。同一轮次、同一教学班只允许一个运行中的任务。
+
+下面的监控**只观察，不提交**。所有监控共用一个名额轮询器，只处理开始等待后的新读数。`timeout_ms` 为 0 表示持续等待。
+
+```bash
+course_rpc '{"command":"add","profile":"3113","wait":false,"spec":{"lesson":"252282","kind":"watch","timeout_ms":60000,"dry_run":true}}'
+course_rpc '{"command":"jobs"}'
+```
+
+将 `dry_run` 设为 `false` 后，发现空位会自动提交选课。下方 `fire` 请求会**实际选课**，不检查名额。将 `select` 改为 `false` 会**实际退课**。
+
+```json
+{
+  "command": "add",
+  "profile": "3113",
+  "wait": true,
+  "spec": {
+    "kind": "fire",
+    "lesson": "252282",
+    "select": true,
+    "at_ms": null,
+    "attempts": 1,
+    "interval_ms": 500
+  }
+}
+```
+
+- `at_ms` 为空时立即提交。定时请传 Unix 毫秒时间戳，调用前检查时钟和时区，过去的时间会立即触发。
+- `attempts` 至少为 1。`interval_ms` 为两次尝试间的毫秒数。只有明确拒绝或确认尚未发出时才会重试。
+- `wait: false` 返回登记时的任务快照。`wait: true` 持有本次 HTTP 请求直到任务结束，适合需要可靠取得最终结果的调用方。断开客户端不会取消任务。
+- 结果为 `unknown`，或提交后连接意外断开时，请先核对运行任务、日志和已选记录，避免重复提交。
+
+## 状态、任务和日志
+
+表内请求体均可直接传给 `course_rpc`。任务 ID 使用返回的数字 `data.id`，与轮次 ID、教学班 ID 不同。
+
+| 请求体 | 返回 |
+| --- | --- |
+| `{"command":"status"}` | `status`，本地登录记录、当前轮次、页面就绪状态、名额读取时间和错误、运行任务数 |
+| `{"command":"jobs"}` | `jobs`，运行中的任务数组 |
+| `{"command":"job","id":1}` | `job`，单个运行中任务的快照 |
+| `{"command":"wait","id":1}` | `job`，等待尚在运行的任务结束 |
+| `{"command":"cancel","id":1}` | `job`，请求停止等待时的快照。已交给执行器的请求会继续完成 |
+| `{"command":"logs"}` | `logs`，包含 `events` 和最新序号 `latest`，最多 512 条 |
+
+任务有 `id`、`profile`、`spec` 和 `progress`。`progress.phase` 在运行时为 `waiting` 或 `submitting`，结束时为 `succeeded`、`failed`、`cancelled`、`expired` 或 `unknown`。结束后任务从服务列表移除，之后再按 ID 查询可能得到 409。可查看 `logs` 或同步已选记录。任务 ID 和日志序号都只在本次 daemon 进程内有效。
+
+`status` 不会发请求验证教务会话。`logged_in_at_ms` 是最近一次登录的记录，`login_lost_at_ms` 是随后首次发现 CAS 重定向的时间。`context_ready` 只表示当前轮次的页面已在本地准备好。即使它为 `true`，若 `login_lost_at_ms` 有值也需要重新登录。不同数据目录之间不会协调同一账号的会话。
+
+请保护数据目录。能访问 socket 的进程可以执行选退课。`cache/runtime/` 权限为 `0700`，同一目录通过进程锁限制为单实例。退出登录清除 Cookie 和登录时间，保留各轮次的快照。请勿分享凭据、缓存或个人课表。

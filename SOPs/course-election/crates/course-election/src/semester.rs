@@ -8,7 +8,7 @@ const SEMESTER_ID_OF_AUTUMN_SEMESTER_OF_2025_ACADEMIC_YEAR: i32 = 395;
 
 pub(crate) fn resolve_semester_id(manual: Option<&str>) -> Result<String> {
     if let Some(value) = manual {
-        return normalize_semester_id(value, "--semester");
+        return normalize_semester_id(value, "学期 ID");
     }
     if let Ok(value) = env::var(SEMESTER_ID_ENV) {
         return normalize_semester_id(&value, SEMESTER_ID_ENV);
@@ -19,7 +19,7 @@ pub(crate) fn resolve_semester_id(manual: Option<&str>) -> Result<String> {
 fn normalize_semester_id(value: &str, source: &str) -> Result<String> {
     let value = value.trim();
     if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        bail!("{source} 必须是数字学期 ID");
+        bail!("{source} 只能包含数字");
     }
     Ok(value.to_string())
 }

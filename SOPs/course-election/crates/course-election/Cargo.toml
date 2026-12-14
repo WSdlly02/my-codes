@@ -3,6 +3,7 @@ name = "course-election"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+rust-version = "1.100"
 
 [dependencies]
 course-election-core.workspace = true
@@ -10,8 +11,10 @@ anyhow.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 clap.workspace = true
+gpui = "0.3"
+gpui-widgets = "0.4"
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
 humantime.workspace = true
 reqwest.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+tempfile = "3"
 tokio.workspace = true

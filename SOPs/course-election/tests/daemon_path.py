@@ -1,20 +1,17 @@
 #!/usr/bin/env python3
-"""CLI/daemon integration using local TLS CONNECT only. No real course writes.
+"""Daemon HTTP integration using local TLS CONNECT only. No real course writes.
 
-Run after cargo build --bins: python3 tests/daemon_path.py
+Run after cargo build -p course-electiond: python3 tests/daemon_path.py
 """
-import http.client
 import http.server
 import json
 from pathlib import Path
-import socket
 import subprocess
 import tempfile
 import time
 import urllib.parse
 import fixture
-
-ROOT = Path(__file__).resolve().parents[1]
+from fixture import until
 
 
 class Reply(http.server.BaseHTTPRequestHandler):
@@ -78,23 +75,6 @@ class Reply(http.server.BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
-class UnixConnection(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__("daemon", timeout=15)
-        self.path = path
-
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.connect(self.path)
-
-
-def until(predicate, timeout=12):
-    end = time.monotonic() + timeout
-    while not predicate():
-        assert time.monotonic() < end, "condition timed out"
-        time.sleep(.04)
-
-
 def main():
     with tempfile.TemporaryDirectory() as directory:
         proxy, env = fixture.start_proxy(directory, Reply)
@@ -104,20 +84,14 @@ def main():
         proxy.login_lost = False
         cwd = Path(directory)
         socket_path = cwd / "cache/runtime/daemon.sock"
-        daemon_cmd = [str(ROOT / "target/debug/course-electiond"), "--data-dir", directory, "--poll", "1s"]
+        daemon_cmd = [fixture.DAEMON, "--data-dir", directory, "--poll", "1s"]
         with (cwd / "daemon.log").open("w+") as log:
             daemon = subprocess.Popen(daemon_cmd, env=env, stdout=log, stderr=log)
             try:
                 until(socket_path.exists)
 
-                def rpc(command, ok=True):
-                    connection = UnixConnection(str(socket_path))
-                    connection.request("POST", "/v1/command", json.dumps(command), {"Content-Type": "application/json"})
-                    response = connection.getresponse()
-                    text = response.read().decode()
-                    connection.close()
-                    assert (response.status == 200) == ok, text
-                    return json.loads(text).get("data") if ok else response.status
+                def rpc(command):
+                    return fixture.post(socket_path, command).get("data")
 
                 def maintain(op, **fields):
                     return rpc({"command": "maintenance", "op": op, **fields})
@@ -144,12 +118,23 @@ def main():
 
                 second = subprocess.run(daemon_cmd, capture_output=True, timeout=5)
                 assert second.returncode != 0 and rpc({"command": "status"})["profile"] is None
-                cli = [str(ROOT / "target/debug/course-election"), "--data-dir", directory]
-                subprocess.run([*cli, "schedule", "--semester", "415"], env=env, check=True)
-                assert (cwd / "class-schedule-415.html").read_text() == "<table>fixture schedule</table>"
+                schedule = maintain("export_schedule", semester="415")
+                assert schedule == {"semester": "415", "html": "<table>fixture schedule</table>"}
+                assert rpc({"command": "status"})["profile"] is None
                 maintain("use_profile", id="3112")
                 maintain("sync_courses")
                 maintain("sync_selected")
+
+                # A dialog opened before another client switched rounds cannot act on the new one.
+                add = {"command": "add", "profile": "3113", "wait": False,
+                       "spec": {"lesson": "105", "kind": "watch", "timeout_ms": 30000, "dry_run": True}}
+                assert "3112" in fixture.post(socket_path, add, 409)
+                assert not rpc({"command": "jobs"}) and not posts()
+                add["profile"] = "3112"
+                observed = rpc(add)
+                assert rpc({"command": "job", "id": observed["id"]})["profile"] == "3112"
+                rpc({"command": "cancel", "id": observed["id"]})
+                until(lambda: not running(observed["id"]))
 
                 # Two watches share one poller and never POST while the course is full.
                 a, b = watch(101), watch(102)
@@ -202,13 +187,7 @@ def main():
                 assert fire(107, at_ms=at_ms)["phase"] == "succeeded"
                 late_ms = proxy.post_times[-1] * 1000 - at_ms
                 assert posts() == count + 1 and proxy.prewarms == warmed + 1 and 0 <= late_ms < 200, late_ms
-                print(f"timed fire sent {late_ms:.0f}ms after --at")
-
-                result = subprocess.run([*cli, "--json", "status"], env=env, capture_output=True, timeout=5)
-                assert result.returncode == 0, result.stderr
-                assert json.loads(result.stdout)["data"]["profile"] == "3113"
-                for args in (["daemon", "stop"], ["arm"], ["jobs"], ["prepare"], ["job", "pause", "1"], ["status", "--force"]):
-                    assert subprocess.run([*cli, *args], capture_output=True).returncode != 0
+                print(f"timed fire sent {late_ms:.0f}ms after at_ms")
 
                 # A CAS redirect on submit is unknown and also updates login status.
                 proxy.login_lost = True
@@ -236,12 +215,13 @@ def main():
                 daemon.terminate()
                 assert daemon.wait(timeout=10) == 0
                 assert not socket_path.exists()
-                # Query cached course numbers and selection with no daemon.
-                for code in ("abc", "abc_001"):
-                    args = [*cli, "--json", "course", "find", "--profile", "3112", "--selected", "--code", code]
-                    result = subprocess.run(args, env=env, capture_output=True, check=True)
-                    assert [entry["lesson"]["id"] for entry in json.loads(result.stdout)["lessons"]] == [105]
-                print("PASS: schedule, offline lookup, lock, shared poller, cancel boundary, reads during POST, profile switch, drop, retries, unknown, timed fire, CLI, login loss, logout, cleanup")
+                # Snapshots remain usable after shutdown. Matching is tested in catalog.rs.
+                cache = cwd / "cache"
+                mapping = json.loads((cache / "mapping_3112.json").read_text())
+                assert mapping["lessons"][0]["no"] == "ABC_001"
+                selected = json.loads((cache / "selected_3112.json").read_text())
+                assert selected["selected"] == {"105": True}
+                print("PASS: schedule, cache, lock, profile guard, shared poller, cancel boundary, reads during POST, profile switch, drop, retries, unknown, timed fire, login loss, logout, cleanup")
             finally:
                 if daemon.poll() is None:
                     daemon.kill()

@@ -1,13 +1,54 @@
 """Local stand-in for jwxt.shmtu.edu.cn: an HTTP CONNECT proxy that terminates TLS with a
 throwaway certificate and hands each request to `server.handler`. Never touches the real site."""
 import glob
+import http.client
+import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import socketserver
 import ssl
 import subprocess
 import threading
+import time
+
+
+ROOT = Path(__file__).resolve().parents[1]
+# Resolve before the tests change the daemon's working directory.
+DAEMON = Path(os.environ.get("COURSE_ELECTIOND_BIN", ROOT / "target/debug/course-electiond")).resolve()
+
+
+def until(predicate, timeout=12):
+    end = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < end, "condition timed out"
+        time.sleep(.04)
+
+
+class UnixConnection(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("daemon", timeout=20)
+        self.path = str(path)
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+def post(socket_path, command, expected_status=200):
+    """Return the complete JSON envelope, or the daemon's plain-text error."""
+    connection = UnixConnection(socket_path)
+    try:
+        connection.request("POST", "/v1/command", json.dumps(command),
+                           {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        text = response.read().decode()
+        assert response.status == expected_status, (response.status, text)
+        return json.loads(text) if expected_status == 200 else text
+    finally:
+        connection.close()
 
 
 def page(token):

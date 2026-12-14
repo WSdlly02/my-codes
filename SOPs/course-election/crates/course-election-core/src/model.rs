@@ -164,3 +164,13 @@ pub struct SelectedSnapshot {
     pub at_ms: i64,
     pub selected: HashMap<String, bool>,
 }
+
+impl LessonCount {
+    /// Seats reserved by the school are unavailable to the vacancy watcher.
+    pub fn vacancies(&self) -> i64 {
+        self.limit
+            .saturating_sub(self.selected)
+            .saturating_sub(self.reserved)
+            .max(0)
+    }
+}

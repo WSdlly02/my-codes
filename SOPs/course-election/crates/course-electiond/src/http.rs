@@ -327,7 +327,7 @@ pub(crate) async fn prewarm(session: &Session) -> Result<()> {
 ///
 /// 唯一权威的复用/失效规则：
 /// - 轮次（profile）不同 ⇒ 不是同一个页面，不复用；
-/// - 我们自己重新渲染了 `defaultPage`（course sync / course selected --sync / profile use）⇒ 页面翻新，旧 token 作废；
+/// - 我们自己重新渲染了 `defaultPage`（sync_courses / sync_selected / use_profile）⇒ 页面翻新，旧 token 作废；
 /// - 服务端明确回"同时打开多个选课页面" ⇒ 作废，下次自动重开。
 struct ElectionPage {
     profile_id: String,
