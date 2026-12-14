@@ -1,11 +1,11 @@
 use crate::model::{ChannelEntry, SelectedSnapshot};
 use serde::{Deserialize, Serialize};
 
-pub(crate) const RUNTIME_DIR: &str = "cache/runtime";
-pub(crate) const SOCKET_FILE: &str = "cache/runtime/daemon.sock";
+pub const RUNTIME_DIR: &str = "cache/runtime";
+pub const SOCKET_FILE: &str = "cache/runtime/daemon.sock";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Spec {
+pub struct Spec {
     pub lesson: String,
     #[serde(flatten)]
     pub trigger: Trigger,
@@ -13,7 +13,7 @@ pub(crate) struct Spec {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum Trigger {
+pub enum Trigger {
     /// Submit at `at_ms` (or right away) regardless of capacity. `select: false` drops.
     Fire {
         select: bool,
@@ -27,7 +27,7 @@ pub(crate) enum Trigger {
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Phase {
+pub enum Phase {
     #[default]
     Waiting,
     /// Handed to the Executor: no longer cancellable.
@@ -61,24 +61,24 @@ impl std::fmt::Display for Phase {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct Progress {
+pub struct Progress {
     pub phase: Phase,
     pub attempts: u32,
     pub last_result: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct IntentView {
+pub struct IntentView {
     pub id: u64,
     pub profile: String,
     pub spec: Spec,
     pub progress: Progress,
 }
 
-// Never derive Debug: Login contains a secret.
+/// Login is a signal. Credentials never cross the socket.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
-pub(crate) enum Command {
+pub enum Command {
     Status,
     Jobs,
     Job {
@@ -104,9 +104,9 @@ pub(crate) enum Command {
 /// Operations executed by the Executor, in order with submissions. Intents whose profile
 /// is no longer the current one end by themselves.
 #[derive(Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub(crate) enum Maintenance {
-    Login(super::login::Credentials),
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Maintenance {
+    Login {},
     Logout,
     /// Fetches the list of election rounds (profiles) into the cache.
     SyncProfiles,
@@ -126,7 +126,7 @@ pub(crate) enum Maintenance {
 impl std::fmt::Display for Maintenance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Maintenance::Login(credentials) => write!(f, "登录 {}", credentials.username),
+            Maintenance::Login {} => f.write_str("登录"),
             Maintenance::Logout => f.write_str("退出登录"),
             Maintenance::SyncProfiles => f.write_str("同步轮次列表"),
             Maintenance::UseProfile { id } => write!(f, "进入 profile {id}"),
@@ -144,7 +144,7 @@ impl From<Maintenance> for Command {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Status {
+pub struct Status {
     pub logged_in_at_ms: Option<i64>,
     /// First time a request was redirected to a login page after `logged_in_at_ms`.
     pub login_lost_at_ms: Option<i64>,
@@ -158,7 +158,7 @@ pub(crate) struct Status {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct LogEvent {
+pub struct LogEvent {
     pub sequence: u64,
     pub at_ms: i64,
     pub message: String,
@@ -166,7 +166,7 @@ pub(crate) struct LogEvent {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
-pub(crate) enum Response {
+pub enum Response {
     Status(Status),
     Jobs(Vec<IntentView>),
     Job(IntentView),
@@ -195,6 +195,27 @@ pub(crate) enum Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_has_no_credentials() {
+        let message = serde_json::to_value(Command::from(Maintenance::Login {})).unwrap();
+        assert_eq!(
+            message,
+            serde_json::json!({"command": "maintenance", "op": "login"})
+        );
+        assert!(serde_json::from_value::<Command>(message.clone()).is_ok());
+        for field in [
+            "credentials",
+            "username",
+            "password",
+            "totp_base32",
+            "api_key",
+        ] {
+            let mut legacy = message.clone();
+            legacy[field] = serde_json::json!("unused");
+            assert!(serde_json::from_value::<Command>(legacy).is_err());
+        }
+    }
 
     #[test]
     fn wire_format() {

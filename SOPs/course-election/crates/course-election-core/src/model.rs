@@ -3,30 +3,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct SavedCookies {
-    #[serde(default)]
-    pub cookies: Vec<SavedCookie>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct SavedCookie {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub value: String,
-    #[serde(default)]
-    pub domain: String,
-    #[serde(default)]
-    pub path: String,
-    #[serde(default)]
-    pub expires: Option<DateTime<FixedOffset>>,
-    #[serde(default, rename = "httpOnly")]
-    pub http_only: bool,
-    #[serde(default)]
-    pub secure: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ChannelEntry {
     #[serde(default, rename = "roundNo")]
     pub round_no: String,

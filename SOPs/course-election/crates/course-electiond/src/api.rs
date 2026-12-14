@@ -1,9 +1,7 @@
 //! Local HTTP over a Unix socket. Access control is the socket file's permissions.
-use super::{
-    protocol::{Command, Response},
-    runtime::Runtime,
-};
+use crate::runtime::Runtime;
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
+use course_election_core::protocol::{Command, Response};
 use std::sync::Arc;
 
 pub(crate) fn router(runtime: Arc<Runtime>) -> Router {

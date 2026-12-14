@@ -1,12 +1,12 @@
 //! Human-readable CLI output. `--json` prints the raw structures instead.
-use super::{
-    cache,
-    protocol::{IntentView, LogEvent, Response, Status, Trigger},
-    support::{format_age, now_ms},
-};
-use crate::model::{ChannelEntry, LessonMappingCache, SelectedSnapshot};
 use chrono::{DateTime, FixedOffset, TimeZone};
 use chrono_tz::Asia::Shanghai;
+use course_election_core::model::{ChannelEntry, LessonMappingCache, SelectedSnapshot};
+use course_election_core::{
+    cache,
+    protocol::{IntentView, LogEvent, Response, Status, Trigger},
+    time::{format_age, now_ms},
+};
 use std::{collections::HashMap, time::Duration};
 
 pub(crate) fn response(response: &Response) -> String {

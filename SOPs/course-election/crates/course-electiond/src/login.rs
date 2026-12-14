@@ -13,8 +13,9 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::app::http::Session;
-use crate::app::support::{BASE_URL, now_ms};
+use crate::http::Session;
+use crate::support::BASE_URL;
+use course_election_core::time::now_ms;
 
 pub(crate) const CAS_HOST: &str = "sso.shmtu.edu.cn";
 const JWXT_HOST: &str = "jwxt.shmtu.edu.cn";
@@ -390,7 +391,7 @@ mod tests {
             .await
             .unwrap();
         assert!(session.cookies().iter().any(|c| c.name == "JSESSIONID"));
-        let saved = crate::app::cache::load_saved_cookies().unwrap();
+        let saved = crate::session_cache::load_saved_cookies().unwrap();
         assert!(
             saved
                 .cookies

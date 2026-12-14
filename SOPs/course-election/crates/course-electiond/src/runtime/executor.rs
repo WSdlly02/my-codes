@@ -3,19 +3,22 @@
 //! Page context changes (reloading defaultPage, login, profile switch) happen under the
 //! write side of `gate`; capacity reads hold the read side. So no read overlaps a change,
 //! and the reader published in `context` always matches the server-side page.
-use super::Context;
+use super::{Context, Journal, Login};
 use crate::{
-    app::{
-        cache,
-        http::{self, Session},
-        login, parser,
-        protocol::{Maintenance, Response},
-        support::now_ms,
-    },
-    model::SelectedSnapshot,
+    http::{self, Session},
+    login, parser, session_cache,
 };
 use anyhow::{Context as _, Result, anyhow};
-use std::sync::Arc;
+use course_election_core::{
+    cache,
+    model::SelectedSnapshot,
+    protocol::{Maintenance, Response},
+    time::now_ms,
+};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::{RwLock, mpsc, oneshot, watch};
 
 pub(super) enum Submitted {
@@ -101,14 +104,21 @@ impl Executor {
     }
 }
 
-pub(super) fn spawn(context: watch::Sender<Context>, gate: Arc<RwLock<()>>) -> Result<Executor> {
-    let session = match cache::load_saved_cookies() {
+pub(super) fn spawn(
+    context: watch::Sender<Context>,
+    gate: Arc<RwLock<()>>,
+    credentials: PathBuf,
+    journal: Arc<Mutex<Journal>>,
+) -> Result<Executor> {
+    let session = match session_cache::load_saved_cookies() {
         Ok(saved) => Session::new(saved.cookies)?,
         Err(_) => Session::empty()?,
     };
     let (sender, requests) = mpsc::channel(64);
     let actor = Actor {
         session,
+        credentials,
+        journal,
         profile: None,
         context,
         gate,
@@ -118,6 +128,8 @@ pub(super) fn spawn(context: watch::Sender<Context>, gate: Arc<RwLock<()>>) -> R
 }
 
 struct Actor {
+    credentials: PathBuf,
+    journal: Arc<Mutex<Journal>>,
     session: Session,
     profile: Option<String>,
     context: watch::Sender<Context>,
@@ -148,8 +160,17 @@ impl Actor {
                 Request::Maintain { maintenance, reply } => {
                     let gate = self.gate.clone();
                     let _changing = gate.write().await;
+                    let what = maintenance.to_string();
                     let result = self.maintain(maintenance).await;
                     self.publish();
+                    let mut journal = self.journal.lock().unwrap();
+                    match &result {
+                        Ok(_) => journal.log(format!("{what}：完成")),
+                        Err(e) => {
+                            journal.log(format!("{what}：失败，{e:#}"));
+                            journal.note_error(e);
+                        }
+                    }
                     let _ = reply.send(result);
                 }
             }
@@ -173,15 +194,15 @@ impl Actor {
 
     async fn ensure_page(&mut self, profile: &str, prewarm: bool) -> Result<()> {
         anyhow::ensure!(self.profile.as_deref() == Some(profile), "profile 已改变");
-        if prewarm {
-            let _ = http::prewarm(&self.session).await;
+        if prewarm && let Err(e) = http::prewarm(&self.session).await {
+            self.journal.lock().unwrap().note_error(&e);
         }
         if !self.session.election_ready(profile) {
             let gate = self.gate.clone();
             let _changing = gate.write().await;
             let result = self.session.prepare_election(profile).await;
             self.publish();
-            result?;
+            result.inspect_err(|e| self.journal.lock().unwrap().note_error(e))?;
         }
         Ok(())
     }
@@ -205,42 +226,50 @@ impl Actor {
                     Submitted::Unknown(format!("未识别的提交响应：{message}"))
                 }
             }
-            Err(e) => Submitted::Unknown(format!("提交结果未知：{e:#}")),
+            Err(e) => {
+                self.journal.lock().unwrap().note_error(&e);
+                Submitted::Unknown(format!("提交结果未知：{e:#}"))
+            }
         }
     }
 
+    fn clear_session(&mut self) -> Result<()> {
+        self.session = Session::empty()?;
+        self.profile = None;
+        self.journal.lock().unwrap().login = Login::default();
+        session_cache::clear_login_state()
+    }
+
     async fn maintain(&mut self, maintenance: Maintenance) -> Result<Response> {
-        let session = &mut self.session;
         match maintenance {
-            Maintenance::Login(credentials) => {
-                self.profile = None;
-                // Never keep an old login session usable after a failed account change.
-                *session = Session::empty()?;
-                cache::clear_login_state()?;
-                *session = login::login(credentials).await?;
-                if let Err(e) = cache::save_login_time(now_ms()) {
+            Maintenance::Login {} => {
+                // Bad local configuration must leave the running session intact.
+                let credentials = login::Credentials::read(&self.credentials)?;
+                self.clear_session()?;
+                self.session = login::login(credentials).await?;
+                let at = now_ms();
+                self.journal.lock().unwrap().login.at_ms = Some(at);
+                if let Err(e) = session_cache::save_login_time(at) {
                     tracing::warn!("保存登录时间失败：{e:#}");
                 }
                 Ok(Response::LoggedIn)
             }
             Maintenance::Logout => {
-                self.profile = None;
-                *session = Session::empty()?;
-                cache::clear_login_state()?;
+                self.clear_session()?;
                 Ok(Response::LoggedOut)
             }
             Maintenance::SyncProfiles => Ok(Response::Profiles(
-                http::fetch_and_cache_channels(session).await?,
+                http::fetch_and_cache_channels(&self.session).await?,
             )),
             Maintenance::UseProfile { id } => {
                 self.profile = None;
-                session.select_profile(&id).await?;
+                self.session.select_profile(&id).await?;
                 self.profile = Some(id.clone());
                 Ok(Response::ProfileInUse { profile: id })
             }
             Maintenance::SyncCourses => {
                 let profile = self.profile.as_deref().context("未进入 profile")?;
-                let data = http::refresh_course_data(session, profile).await?;
+                let data = http::refresh_course_data(&mut self.session, profile).await?;
                 Ok(Response::CoursesSynced {
                     courses: data.mapping.lessons.len(),
                     counts: data.counts.as_ref().map(|c| c.counts.len()),
@@ -252,13 +281,13 @@ impl Actor {
                 let snapshot = SelectedSnapshot {
                     profile: profile.into(),
                     at_ms: now_ms(),
-                    selected: http::fetch_elected_lesson_ids(session, profile).await?,
+                    selected: http::fetch_elected_lesson_ids(&mut self.session, profile).await?,
                 };
                 cache::save_selected_snapshot(&snapshot)?;
                 Ok(Response::Selected(snapshot))
             }
             Maintenance::ExportSchedule { semester } => Ok(Response::Schedule {
-                html: http::query_class_schedule_html(session, &semester).await?,
+                html: http::query_class_schedule_html(&self.session, &semester).await?,
                 semester,
             }),
         }

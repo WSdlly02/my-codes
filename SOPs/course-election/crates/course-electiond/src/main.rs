@@ -1,8 +1,17 @@
+mod api;
+mod daemon;
+mod http;
+mod login;
+mod parser;
+mod runtime;
+mod session_cache;
+mod support;
+
 use std::process::ExitCode;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match course_election::app::run_daemon().await {
+    match daemon::run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error:#}");

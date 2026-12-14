@@ -5,9 +5,9 @@ use super::{
     Capacity, Context,
     executor::{Executor, Submitted},
 };
-use crate::app::{
+use course_election_core::{
     protocol::{Phase, Progress, Trigger},
-    support::now_ms,
+    time::now_ms,
 };
 use std::{future::Future, time::Duration};
 use tokio::{
@@ -197,7 +197,7 @@ fn instant_at(at_ms: i64) -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::runtime::executor::{Request, fake};
+    use crate::runtime::executor::{Request, fake};
     use tokio::sync::mpsc;
 
     struct Rig {
@@ -251,7 +251,7 @@ mod tests {
     }
 
     fn read(vacant: bool) -> Capacity {
-        let count = crate::model::LessonCount {
+        let count = course_election_core::model::LessonCount {
             selected: if vacant { 59 } else { 60 },
             limit: 60,
             ..Default::default()

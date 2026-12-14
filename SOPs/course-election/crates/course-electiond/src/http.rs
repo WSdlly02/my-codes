@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::DateTime;
+use course_election_core::time::now_fixed;
 use reqwest::cookie::{CookieStore, Jar};
 use reqwest::header::{
     ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER,
@@ -9,21 +10,21 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::app::cache::{
-    load_count_snapshot, save_channel_cache, save_cookies, save_count_snapshot, save_mapping_cache,
-};
-use crate::app::login::CAS_HOST;
-use crate::app::parser::{
+use crate::login::CAS_HOST;
+use crate::parser::{
     build_lesson_count_snapshot, build_lesson_mapping_cache, parse_channels, parse_count_payload,
     parse_elec_session_time, parse_elected_ids, parse_lesson_payload, parse_unique_std_id,
     selection_session_expired,
 };
-use crate::app::support::{
-    BASE_URL, DEFAULT_TIMEOUT_SECS, RETRY_ATTEMPTS, now_fixed, should_retry_status, urlencoding,
+use crate::session_cache::{SavedCookie, save_cookies};
+use crate::support::{
+    BASE_URL, DEFAULT_TIMEOUT_SECS, RETRY_ATTEMPTS, should_retry_status, urlencoding,
 };
-use crate::model::{
+use course_election_core::cache::{
+    load_count_snapshot, save_channel_cache, save_count_snapshot, save_mapping_cache,
+};
+use course_election_core::model::{
     ChannelCache, ChannelEntry, Lesson, LessonCount, LessonCountSnapshot, LessonMappingCache,
-    SavedCookie,
 };
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:154.0) Gecko/20100101 Firefox/154.0";
@@ -180,7 +181,7 @@ impl Session {
         if cookies.is_empty() {
             return Ok(());
         }
-        save_cookies(&cookies)
+        save_cookies(cookies)
     }
 
     pub(crate) async fn is_session_valid(&self) -> bool {
@@ -326,7 +327,7 @@ pub(crate) async fn prewarm(session: &Session) -> Result<()> {
 ///
 /// 唯一权威的复用/失效规则：
 /// - 轮次（profile）不同 ⇒ 不是同一个页面，不复用；
-/// - 我们自己重新渲染了 `defaultPage`（refresh / find --selected / 打开新页面）⇒ 页面翻新，旧 token 作废；
+/// - 我们自己重新渲染了 `defaultPage`（course sync / course selected --sync / profile use）⇒ 页面翻新，旧 token 作废；
 /// - 服务端明确回"同时打开多个选课页面" ⇒ 作废，下次自动重开。
 struct ElectionPage {
     profile_id: String,
@@ -539,12 +540,15 @@ async fn batch_operate(
             .body(format!("operator0={}", urlencoding(&operator)))
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("发送选课请求失败")?;
         reject_redirect(&response, "选课提交")?;
         response
-            .error_for_status()?
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?
             .text()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("读取选课响应失败")
     }
     .await;
@@ -581,7 +585,11 @@ async fn fetch_class_schedule_entry_html(session: &Session, semester_id: &str) -
         )
         .await?;
     reject_redirect(&response, "课表入口")?;
-    response.text().await.context("读取课表入口页失败")
+    response
+        .error_for_status()?
+        .text()
+        .await
+        .context("读取课表入口页失败")
 }
 
 async fn fetch_class_schedule_table_html(
@@ -625,7 +633,11 @@ async fn fetch_class_schedule_table_html(
         .await
         .context("请求课表详情失败")?;
     reject_redirect(&response, "课表详情")?;
-    response.text().await.context("读取课表详情失败")
+    response
+        .error_for_status()?
+        .text()
+        .await
+        .context("读取课表详情失败")
 }
 
 /// A request was redirected to the CAS login page: the login is gone.

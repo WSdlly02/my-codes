@@ -1,4 +1,6 @@
-use crate::model::{ArrangeInfo, Lesson, LessonCount, LessonCountSnapshot, LessonMappingCache};
+use course_election_core::model::{
+    ArrangeInfo, Lesson, LessonCount, LessonCountSnapshot, LessonMappingCache,
+};
 use std::collections::HashMap;
 
 #[derive(serde::Serialize)]
@@ -113,17 +115,14 @@ fn match_lesson_filter(lesson: &Lesson, filter: &LessonQueryFilter) -> bool {
     }
     if let Some(code) = filter.code.as_ref()
         && !lesson.code.eq_ignore_ascii_case(code)
+        && !lesson.no.eq_ignore_ascii_case(code)
     {
         return false;
     }
-    if filter.selected_only
-        && !filter
+    !filter.selected_only
+        || filter
             .selected_lesson_ids
             .contains_key(&lesson.id.to_string())
-    {
-        return false;
-    }
-    true
 }
 
 fn format_arrange_info(arrange: &ArrangeInfo) -> String {

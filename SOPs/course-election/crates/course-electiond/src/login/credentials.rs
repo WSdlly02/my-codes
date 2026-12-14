@@ -1,10 +1,9 @@
 use anyhow::{Context, Result, anyhow};
-use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Serialize, Deserialize)]
+// Daemon-only. Do not derive Debug or Serialize for secrets.
 pub(crate) struct Credentials {
-    pub(crate) username: String,
+    pub(super) username: String,
     pub(super) password: String,
     pub(super) totp_base32: String,
     pub(super) api_key: String,

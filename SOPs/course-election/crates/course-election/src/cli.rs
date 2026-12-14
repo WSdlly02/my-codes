@@ -1,13 +1,16 @@
-use super::{
-    cache,
+use crate::{
     output::{self, LessonQueryFilter},
-    protocol::{Command, Maintenance, Phase, Response, SOCKET_FILE, Spec, Trigger},
-    render, support,
+    render, semester,
 };
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{DateTime, FixedOffset, NaiveTime, TimeZone};
 use chrono_tz::Asia::Shanghai;
 use clap::{Args, Parser, Subcommand};
+use course_election_core::{
+    cache,
+    protocol::{Command, Maintenance, Phase, Response, SOCKET_FILE, Spec, Trigger},
+    time,
+};
 use serde::Serialize;
 use std::{path::PathBuf, time::Duration};
 
@@ -35,12 +38,8 @@ struct Cli {
 enum Action {
     /// 查看 daemon：当前 profile、选课页面、名额读取、运行中意图
     Status,
-    /// 登录（CAS 与验证码识别由 daemon 完成）；完成后全部意图结束
-    Login {
-        /// 凭据文件（相对于调用 CLI 的目录），包含 USERNAME、PASSWORD、TOTP_BASE32 和 DEEPSEEK_API_KEY
-        #[arg(long, default_value = ".env")]
-        credentials: PathBuf,
-    },
+    /// 让 daemon 重新读取其凭据文件并登录；重新认证会结束原有意图
+    Login,
     /// 退出登录并清除 Cookie；全部意图结束
     Logout,
     /// 选课轮次（profile）：列出，或进入某个轮次
@@ -198,7 +197,7 @@ fn parse_at(text: &str) -> Result<i64, String> {
                 .map_err(
                     |_| "格式应为 HH:MM[:SS] 或 RFC 3339，如 13:00 或 2026-09-23T13:00:00+08:00",
                 )?;
-            let today = support::now_fixed().date_naive();
+            let today = time::now_fixed().date_naive();
             Shanghai
                 .from_local_datetime(&today.and_time(time))
                 .single()
@@ -206,7 +205,7 @@ fn parse_at(text: &str) -> Result<i64, String> {
                 .timestamp_millis()
         }
     };
-    if at <= support::now_ms() {
+    if at <= time::now_ms() {
         return Err("该时刻已过（HH:MM 指今天；跨天请写完整的 RFC 3339 时刻）".into());
     }
     Ok(at)
@@ -397,7 +396,7 @@ async fn selected(sync: bool, profile: Option<String>, json: bool) -> Result<()>
 }
 
 async fn schedule(semester: Option<String>, output: Option<PathBuf>, json: bool) -> Result<()> {
-    let semester = support::resolve_semester_id(semester.as_deref())?;
+    let semester = semester::resolve_semester_id(semester.as_deref())?;
     let path = output.unwrap_or_else(|| format!("class-schedule-{semester}.html").into());
     let Response::Schedule { html, .. } =
         rpc(Maintenance::ExportSchedule { semester }.into()).await?
@@ -410,17 +409,12 @@ async fn schedule(semester: Option<String>, output: Option<PathBuf>, json: bool)
 }
 
 pub(crate) async fn run() -> Result<()> {
-    let mut cli = Cli::parse();
-    if let Action::Login { credentials } = &mut cli.command {
-        *credentials = std::path::absolute(&*credentials)?;
-    }
+    let cli = Cli::parse();
     std::env::set_current_dir(&cli.data_dir)?;
     let json = cli.json;
     let command = match cli.command {
         Action::Status => Command::Status,
-        Action::Login { credentials } => {
-            Maintenance::Login(super::login::Credentials::read(&credentials)?).into()
-        }
+        Action::Login => Maintenance::Login {}.into(),
         Action::Logout => Maintenance::Logout.into(),
         Action::Profile(ProfileAction::List { sync: true }) => Maintenance::SyncProfiles.into(),
         Action::Profile(ProfileAction::List { sync: false }) => {
@@ -520,8 +514,8 @@ mod tests {
         assert_eq!(parse_at("2099-01-01T13:00:00+08:00"), Ok(4_070_926_800_000));
         assert!(parse_at("2000-01-01T00:00:00+08:00").is_err());
         assert!(parse_at("13点").is_err());
-        let soon = support::now_fixed() + chrono::Duration::minutes(2);
-        if soon.date_naive() == support::now_fixed().date_naive() {
+        let soon = time::now_fixed() + chrono::Duration::minutes(2);
+        if soon.date_naive() == time::now_fixed().date_naive() {
             let at = parse_at(&soon.format("%H:%M:%S").to_string()).unwrap();
             assert!((at - soon.timestamp_millis()).abs() < 1000);
         }
@@ -532,6 +526,7 @@ mod tests {
         for args in [
             &["daemon", "stop"][..],
             &["arm"],
+            &["login", "--credentials", "unused.env"],
             &["prepare"],
             &["jobs"],
             &["cache", "clear"],

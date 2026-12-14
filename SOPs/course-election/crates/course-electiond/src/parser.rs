@@ -1,11 +1,12 @@
 use anyhow::{Context, Result, bail};
 use chrono::TimeZone;
 use chrono_tz::Asia::Shanghai;
+use course_election_core::time::now_fixed;
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
 
-use crate::app::support::{BASE_URL, normalize_index_key, now_fixed, split_teachers};
-use crate::model::{
+use crate::support::{BASE_URL, normalize_index_key, split_teachers};
+use course_election_core::model::{
     ChannelEntry, Lesson, LessonCount, LessonCountSnapshot, LessonMappingCache, LessonRef,
 };
 
@@ -358,7 +359,7 @@ mod tests {
         build_lesson_mapping_cache, parse_count_payload, parse_lesson_payload,
         selection_response_recognized, summarize_selection_response,
     };
-    use crate::model::Lesson;
+    use course_election_core::model::Lesson;
 
     #[test]
     fn election_token_comes_from_input_value() {

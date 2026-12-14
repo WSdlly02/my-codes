@@ -137,7 +137,7 @@ pub(super) async fn totp_answer(
 mod tests {
     use super::*;
     fn mfa_fixture() -> serde_json::Value {
-        serde_json::from_str(include_str!("../../../tests/fixtures/cas-mfa.json")).unwrap()
+        serde_json::from_str(include_str!("../../../../tests/fixtures/cas-mfa.json")).unwrap()
     }
 
     #[test]

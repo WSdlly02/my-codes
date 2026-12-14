@@ -4,21 +4,22 @@ mod executor;
 mod intent;
 
 use crate::{
-    app::{
-        cache,
-        http::{self, CountReader},
-        parser,
-        protocol::{
-            Command, IntentView, LogEvent, Maintenance, Progress, Response, Spec, Status, Trigger,
-        },
-        support::{format_age, now_ms},
-    },
-    model::LessonCount,
+    http::{self, CountReader},
+    parser, session_cache,
 };
 use anyhow::{Context as _, Result, bail, ensure};
+use course_election_core::{
+    cache,
+    model::LessonCount,
+    protocol::{
+        Command, IntentView, LogEvent, Maintenance, Progress, Response, Spec, Status, Trigger,
+    },
+    time::{format_age, now_ms},
+};
 use executor::Executor;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -78,9 +79,14 @@ struct Login {
 
 #[derive(Default)]
 struct State {
-    login: Login,
     next_id: u64,
     intents: BTreeMap<u64, Handle>,
+}
+
+/// The actor and poller record session changes even when the CLI disconnects.
+#[derive(Default)]
+struct Journal {
+    login: Login,
     logs: VecDeque<LogEvent>,
     sequence: u64,
 }
@@ -92,27 +98,66 @@ pub(crate) struct Runtime {
     poll: Duration,
     /// Never held across an await.
     state: Mutex<State>,
+    journal: Arc<Mutex<Journal>>,
     /// Parent of every intent's token; cancelled on shutdown.
     shutdown: CancellationToken,
     tasks: TaskTracker,
 }
 
+impl Journal {
+    fn log(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        tracing::info!("{message}");
+        self.sequence += 1;
+        let event = LogEvent {
+            sequence: self.sequence,
+            at_ms: now_ms(),
+            message,
+        };
+        if self.logs.len() == LOG_CAPACITY {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(event);
+    }
+
+    /// Records the first sign that the login is gone, with how long it lasted.
+    fn note_error(&mut self, error: &anyhow::Error) {
+        if !http::login_lost(error) {
+            return;
+        }
+        let now = now_ms();
+        if self.login.lost_at_ms.is_some() {
+            return;
+        }
+        self.login.lost_at_ms = Some(now);
+        self.log(match self.login.at_ms {
+            Some(at) => format!(
+                "登录已失效：登录后约 {} 发现被重定向到登录页",
+                format_age(now - at)
+            ),
+            None => "登录已失效：被重定向到登录页（登录时间未知）".into(),
+        });
+    }
+}
+
 impl Runtime {
-    pub(crate) fn start(poll: Duration) -> Result<Arc<Self>> {
+    pub(crate) fn start(poll: Duration, credentials: PathBuf) -> Result<Arc<Self>> {
         let (context_tx, context) = watch::channel(Context::default());
         let gate = Arc::new(RwLock::new(()));
+        let journal = Arc::new(Mutex::new(Journal {
+            login: Login {
+                at_ms: session_cache::load_login_time(),
+                lost_at_ms: None,
+            },
+            ..Journal::default()
+        }));
         let runtime = Arc::new(Self {
-            exec: executor::spawn(context_tx, gate.clone())?,
+            exec: executor::spawn(context_tx, gate.clone(), credentials, journal.clone())?,
             context,
             capacity: watch::channel(None).0,
             poll,
-            state: Mutex::new(State {
-                login: Login {
-                    at_ms: cache::load_login_time(),
-                    lost_at_ms: None,
-                },
-                ..State::default()
-            }),
+            state: Mutex::default(),
+            journal,
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
         });
@@ -130,19 +175,7 @@ impl Runtime {
     }
 
     fn log(&self, message: impl Into<String>) {
-        let message = message.into();
-        tracing::info!("{message}");
-        let mut state = self.state.lock().unwrap();
-        state.sequence += 1;
-        let event = LogEvent {
-            sequence: state.sequence,
-            at_ms: now_ms(),
-            message,
-        };
-        if state.logs.len() == LOG_CAPACITY {
-            state.logs.pop_front();
-        }
-        state.logs.push_back(event);
+        self.journal.lock().unwrap().log(message);
     }
 
     pub(crate) async fn handle(self: &Arc<Self>, command: Command) -> Result<Response> {
@@ -167,10 +200,10 @@ impl Runtime {
                 Ok(Response::Job(wait_end(view, progress).await))
             }
             Command::Logs => {
-                let state = self.state.lock().unwrap();
+                let journal = self.journal.lock().unwrap();
                 Ok(Response::Logs {
-                    events: state.logs.iter().cloned().collect(),
-                    latest: state.sequence,
+                    events: journal.logs.iter().cloned().collect(),
+                    latest: journal.sequence,
                 })
             }
             Command::Add { spec, wait } => {
@@ -202,58 +235,14 @@ impl Runtime {
                     );
                 }
                 // Intents of a replaced context end by themselves once it is published.
-                let what = maintenance.to_string();
-                let login_changes =
-                    matches!(maintenance, Maintenance::Login(_) | Maintenance::Logout);
-                let logged_in = matches!(maintenance, Maintenance::Login(_));
-                let result = self.exec.maintain(maintenance).await;
-                if login_changes {
-                    // A failed login also leaves no usable session behind.
-                    self.state.lock().unwrap().login = Login {
-                        at_ms: (logged_in && result.is_ok()).then(now_ms),
-                        lost_at_ms: None,
-                    };
-                }
-                self.log(match &result {
-                    Ok(_) => format!("{what}：完成"),
-                    Err(e) => format!("{what}：失败，{e:#}"),
-                });
-                if let Err(e) = &result {
-                    self.note_error(e);
-                }
-                result
+                self.exec.maintain(maintenance).await
             }
         }
-    }
-
-    /// Records the first sign that the login is gone, with how long it lasted.
-    fn note_error(&self, error: &anyhow::Error) {
-        if !http::login_lost(error) {
-            return;
-        }
-        let now = now_ms();
-        let at_ms = {
-            let mut state = self.state.lock().unwrap();
-            if state.login.lost_at_ms.is_some() {
-                return;
-            }
-            state.login.lost_at_ms = Some(now);
-            state.login.at_ms
-        };
-        self.log(match at_ms {
-            Some(at) => format!(
-                "登录已失效：登录后约 {} 发现被重定向到登录页",
-                format_age(now - at)
-            ),
-            None => "登录已失效：被重定向到登录页（登录时间未知）".into(),
-        });
     }
 
     fn status(&self) -> Status {
-        let (intents, login) = {
-            let state = self.state.lock().unwrap();
-            (state.intents.len(), state.login)
-        };
+        let intents = self.state.lock().unwrap().intents.len();
+        let login = self.journal.lock().unwrap().login;
         let context = self.context.borrow();
         let capacity = self.capacity.borrow();
         Status {
@@ -264,7 +253,9 @@ impl Runtime {
             stopping: self.shutdown.is_cancelled(),
             poll_ms: self.poll.as_millis() as u64,
             counts_at_ms: capacity.as_ref().map(|c| c.at_ms),
-            read_error: capacity.as_ref().and_then(|c| c.result.clone().err()),
+            read_error: capacity
+                .as_ref()
+                .and_then(|c| c.result.as_ref().err().cloned()),
             intents,
         }
     }
@@ -378,7 +369,7 @@ impl Runtime {
                 }
                 Err(e) => {
                     tracing::warn!("名额读取失败：{e:#}");
-                    self.note_error(e);
+                    self.journal.lock().unwrap().note_error(e);
                 }
             }
             self.capacity.send_replace(Some(Capacity {

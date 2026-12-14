@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """【方式二】直接给学号查个人课表 —— 不访问"课表入口页"
 
-和方式一（tests/fetch_student_table.py，也就是二进制 export-schedule 的做法）对比：
+这是访问真实教务系统的手动脚本。与 course-election schedule 的流程对比如下。
 
   方式一（二进制）:
       GET  课表入口页 courseTableForStd.action
-            └─ 从页面 JS 里正则抠出 == "std" 分支的学号（416704）
+            └─ 从页面 JS 里正则抠出 == "std" 分支的学号
       POST courseTableForStd!courseTable.action   setting.kind=std & ids=<抠出来的学号>
             ↑ 学号是"从页面里发现的"，用户不用告诉程序
 
@@ -17,7 +17,6 @@
 也就是说：**POST 那一步完全一样，只差"学号从哪来" + 有没有前置的入口页请求**。
 
 用法: python3 tests/fetch_student_table_by_id.py <学号> [学期ID]
-例如: python3 tests/fetch_student_table_by_id.py 416704 415
 """
 import json
 import re

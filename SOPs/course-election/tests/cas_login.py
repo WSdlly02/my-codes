@@ -60,7 +60,7 @@ class Reply(BaseHTTPRequestHandler):
         step = form["execution"][0]
         self.server.steps.append(step)
         if step == "fixture-password":
-            assert [form[k][0] for k in ("username", "password", "validateCode", "captchaToken")] == ["user", "pass", "12", "challenge"]
+            assert [form[k][0] for k in ("username", "password", "validateCode", "captchaToken")] == [self.server.username, "pass", "12", "challenge"]
             self.reply(PAGES["mfa_choice"])
         elif step == "fixture-choice":
             assert form["mfaProvider"] == ["mfa-gauth"]
@@ -82,30 +82,54 @@ if __name__ == "__main__":
         env.pop("DEEPSEEK_API_KEY", None)
         env.pop("TOTP_BASE32", None)
         env["TMPDIR"] = directory
-        client_dir = Path(directory) / "client"
-        client_dir.mkdir()
-        credentials = client_dir / ".env"
+        root = Path(directory)
+        daemon_dir, client_dir, data = root / "daemon", root / "client", root / "data"
+        for folder in (daemon_dir, client_dir, data):
+            folder.mkdir()
         values = "USERNAME=user\nPASSWORD='pass'\nTOTP_BASE32=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\nDEEPSEEK_API_KEY=test-key\n"
-        credentials.write_text(values)
-        daemon = subprocess.Popen([ROOT / "target/debug/course-electiond", "--data-dir", directory], env=env)
+        login = [ROOT / "target/debug/course-election", "--data-dir", data, "login"]
+        client_env = dict(env, DEEPSEEK_API_KEY="wrong-client-key", TOTP_BASE32="invalid")
+        options = dict(cwd=client_dir, env=client_env, stdin=subprocess.DEVNULL, timeout=20)
         try:
-            until((Path(directory) / "cache/runtime/daemon.sock").exists)
-            login = [ROOT / "target/debug/course-election", "--data-dir", directory, "login"]
-            options = dict(cwd=client_dir, stdin=subprocess.DEVNULL, timeout=20)
-            subprocess.run(login, env=env, check=True, **options)
-            # Read the selected file again, honoring the calling CLI's env overrides.
-            other = client_dir / "other.env"
-            other.write_text(values.replace("test-key", "unused").replace("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "invalid"))
-            subprocess.run(login + ["--credentials", "other.env"],
-                           env=dict(env, DEEPSEEK_API_KEY="test-key", TOTP_BASE32="GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"),
-                           check=True, **options)
-            assert proxy.steps == ["fixture-password", "fixture-choice", "fixture-totp", "fixture-trust"] * 2
-            credentials.write_text("USERNAME=user\n")
-            missing = subprocess.run(login, env=env, capture_output=True, **options)
-            assert missing.returncode and b"PASSWORD" in missing.stderr
+            for explicit in (False, True):
+                args = [ROOT / "target/debug/course-electiond", "--data-dir", data]
+                daemon_env = env.copy()
+                credentials = daemon_dir / (".env" if not explicit else "other.env")
+                content = values
+                if explicit:
+                    args += ["--credentials", credentials.name]
+                    daemon_env.update(DEEPSEEK_API_KEY="test-key", TOTP_BASE32="GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+                    content = values.replace("test-key", "unused").replace("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "invalid")
+                daemon = subprocess.Popen(args, cwd=daemon_dir, env=daemon_env)
+                try:
+                    until((data / "cache/runtime/daemon.sock").exists)
+                    missing = subprocess.run(login, capture_output=True, **options)
+                    assert missing.returncode and credentials.name.encode() in missing.stderr
+                    for username in ("user", "rotated"):
+                        proxy.username = username
+                        credentials.write_text(content.replace("USERNAME=user", "USERNAME=" + username))
+                        subprocess.run(login, check=True, **options)
+
+                    def status():
+                        result = subprocess.run([*login[:-1], "--json", "status"], capture_output=True, check=True, **options)
+                        return json.loads(result.stdout)["data"]
+
+                    before = status()["logged_in_at_ms"]
+                    assert before is not None
+                    credentials.write_text("USERNAME=user\n")
+                    missing = subprocess.run(login, capture_output=True, **options)
+                    assert missing.returncode and b"PASSWORD" in missing.stderr
+                    assert status()["logged_in_at_ms"] == before
+                    credentials.write_text("SECRET VALUE SHOULD NEVER APPEAR\n")
+                    bad = subprocess.run(login, capture_output=True, **options)
+                    assert bad.returncode and b"SECRET VALUE" not in bad.stderr
+                    assert status()["logged_in_at_ms"] == before
+                finally:
+                    daemon.terminate()
+                    assert daemon.wait(timeout=5) == 0
+            assert proxy.steps == ["fixture-password", "fixture-choice", "fixture-totp", "fixture-trust"] * 4
             assert not proxy.errors, proxy.errors
+            print("PASS: daemon credentials, cwd, env overrides, rotation, error handling, CAS MFA")
         finally:
-            daemon.terminate()
-            daemon.wait(timeout=5)
             proxy.shutdown()
             proxy.server_close()

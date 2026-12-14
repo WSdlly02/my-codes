@@ -34,10 +34,18 @@ class Reply(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
         server.log.append((self.command, url.path, query, body))
         status = 200
-        if "defaultPage" in url.path:
+        if url.path.endswith("/courseTableForStd.action"):
+            data = 'if(jQuery("#courseTableType").val()=="std"){bg.form.addInput(form,"ids","123456");}'
+        elif "courseTableForStd!courseTable" in url.path:
+            form = urllib.parse.parse_qs(body)
+            assert form["semester.id"] == ["415"] and form["ids"] == ["123456"]
+            data = "<table>fixture schedule</table>"
+        elif "stdElectCourse!data.action" in url.path:
+            data = "var lessonJSONs=[{id:105,code:'ABC',no:'ABC_001',name:'Test'}];"
+        elif "defaultPage" in url.path:
             server.token += 1
             data = fixture.page(str(server.token)) + '<script>var electedIds={};electedIds["l105"]=true;</script>'
-        elif "queryStdCount" in url.path and server.login_lost:
+        elif server.login_lost and ("queryStdCount" in url.path or "batchOperator" in url.path):
             self.send_response(302)
             self.send_header("Location", "https://sso.shmtu.edu.cn/cas/login?service=fixture")
             self.send_header("Content-Length", "0")
@@ -129,14 +137,19 @@ def main():
                     return any(f"意图 {i} 结束：{phase}" in e["message"] for e in rpc({"command": "logs"})["events"])
 
                 def posts():
-                    return sum(row[0] == "POST" for row in proxy.log)
+                    return sum(row[0] == "POST" and "batchOperator" in row[1] for row in proxy.log)
 
                 def reads():
                     return sum("queryStdCount" in row[1] for row in proxy.log)
 
                 second = subprocess.run(daemon_cmd, capture_output=True, timeout=5)
                 assert second.returncode != 0 and rpc({"command": "status"})["profile"] is None
+                cli = [str(ROOT / "target/debug/course-election"), "--data-dir", directory]
+                subprocess.run([*cli, "schedule", "--semester", "415"], env=env, check=True)
+                assert (cwd / "class-schedule-415.html").read_text() == "<table>fixture schedule</table>"
                 maintain("use_profile", id="3112")
+                maintain("sync_courses")
+                maintain("sync_selected")
 
                 # Two watches share one poller and never POST while the course is full.
                 a, b = watch(101), watch(102)
@@ -180,6 +193,8 @@ def main():
                 proxy.post_status, count = 500, posts()
                 assert fire(105, attempts=3)["phase"] == "unknown" and posts() == count + 1
 
+                assert all("elecSessionTime" not in e["message"] for e in rpc({"command": "logs"})["events"])
+
                 # A timed fire warms up early and fires on its own timer.
                 proxy.post_status, proxy.post_reply, count = 200, "选课成功", posts()
                 warmed = proxy.prewarms
@@ -189,20 +204,27 @@ def main():
                 assert posts() == count + 1 and proxy.prewarms == warmed + 1 and 0 <= late_ms < 200, late_ms
                 print(f"timed fire sent {late_ms:.0f}ms after --at")
 
-                cli = [str(ROOT / "target/debug/course-election"), "--data-dir", directory]
                 result = subprocess.run([*cli, "--json", "status"], env=env, capture_output=True, timeout=5)
                 assert result.returncode == 0, result.stderr
                 assert json.loads(result.stdout)["data"]["profile"] == "3113"
                 for args in (["daemon", "stop"], ["arm"], ["jobs"], ["prepare"], ["job", "pause", "1"], ["status", "--force"]):
                     assert subprocess.run([*cli, *args], capture_output=True).returncode != 0
 
-                # A read redirected to the gateway login page is reported once, with the time.
+                # A CAS redirect on submit is unknown and also updates login status.
+                proxy.login_lost = True
+                count = posts()
+                assert fire(109, attempts=3)["phase"] == "unknown" and posts() == count + 1
+                assert rpc({"command": "status"})["login_lost_at_ms"] is not None
+                maintain("logout")
+                maintain("use_profile", id="3113")
+
+                # Repeated CAS redirects while polling are reported once per session.
                 e = watch(109)
                 proxy.login_lost = True
                 until(lambda: rpc({"command": "status"})["login_lost_at_ms"] is not None)
                 time.sleep(2.2)
-                lost = [m["message"] for m in rpc({"command": "logs"})["events"] if "登录已失效" in m["message"]]
-                assert len(lost) == 1, lost
+                lost = [m["message"] for m in rpc({"command": "logs"})["events"] if m["message"].startswith("登录已失效：")]
+                assert len(lost) == 2, lost
                 proxy.login_lost = False
 
                 # Logout cancels everything and clears the login record.
@@ -214,7 +236,12 @@ def main():
                 daemon.terminate()
                 assert daemon.wait(timeout=10) == 0
                 assert not socket_path.exists()
-                print("PASS: lock, shared poller, cancel boundary, reads during POST, profile switch, drop, retries, unknown, timed fire, CLI, login loss, logout, cleanup")
+                # Query cached course numbers and selection with no daemon.
+                for code in ("abc", "abc_001"):
+                    args = [*cli, "--json", "course", "find", "--profile", "3112", "--selected", "--code", code]
+                    result = subprocess.run(args, env=env, capture_output=True, check=True)
+                    assert [entry["lesson"]["id"] for entry in json.loads(result.stdout)["lessons"]] == [105]
+                print("PASS: schedule, offline lookup, lock, shared poller, cancel boundary, reads during POST, profile switch, drop, retries, unknown, timed fire, CLI, login loss, logout, cleanup")
             finally:
                 if daemon.poll() is None:
                     daemon.kill()

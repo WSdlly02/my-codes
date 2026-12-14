@@ -1,10 +1,7 @@
-use super::{
-    api,
-    protocol::{RUNTIME_DIR, SOCKET_FILE},
-    runtime::Runtime,
-};
+use crate::{api, runtime::Runtime};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use course_election_core::protocol::{RUNTIME_DIR, SOCKET_FILE};
 use std::{fs, future::IntoFuture, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
 use tokio::{
     net::UnixListener,
@@ -21,6 +18,9 @@ struct Args {
     /// 数据目录（存放 Cookie、课程缓存和 socket），须已存在
     #[arg(long, default_value = ".")]
     data_dir: PathBuf,
+    /// 登录凭据文件，相对路径以 daemon 启动目录为准；每次 login 重新读取
+    #[arg(long, default_value = ".env")]
+    credentials: PathBuf,
     /// 所有 watch 共享的名额读取间隔，至少 1s；越短越早发现空位，对服务器的压力也越大
     #[arg(long, default_value = "5s", value_parser = humantime::parse_duration)]
     poll: Duration,
@@ -29,6 +29,7 @@ struct Args {
 pub(crate) async fn run() -> Result<()> {
     let args = Args::parse();
     ensure!(args.poll >= Duration::from_secs(1), "--poll 至少 1s");
+    let credentials = std::path::absolute(&args.credentials)?;
     std::env::set_current_dir(&args.data_dir).context("打开数据目录失败")?;
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -56,7 +57,7 @@ pub(crate) async fn run() -> Result<()> {
         on_signal.cancel();
     });
 
-    let runtime = Runtime::start(args.poll)?;
+    let runtime = Runtime::start(args.poll, credentials)?;
     let server = tokio::spawn(
         axum::serve(listener, api::router(runtime.clone()))
             .with_graceful_shutdown(shutdown.clone().cancelled_owned())
