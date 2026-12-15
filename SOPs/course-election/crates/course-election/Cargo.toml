@@ -11,9 +11,7 @@ anyhow.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 clap.workspace = true
-gpui = "0.3"
-gpui-widgets = "0.4"
-gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
+gpui-kit = "1"
 humantime.workspace = true
 reqwest.workspace = true
 tempfile = "3"

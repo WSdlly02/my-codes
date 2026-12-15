@@ -1,6 +1,6 @@
 //! First use, before there is a local catalog or an active election round.
 use super::{Desk, dialogs::Dialog, style::*};
-use gpui::{Context, Div, div, prelude::*, px, relative, rgb};
+use gpui_kit::{Context, Div, div, prelude::*, px, relative, rgb};
 
 impl Desk {
     pub(super) fn start_page(&self, compact: bool, cx: &Context<Self>) -> Div {
@@ -91,7 +91,7 @@ impl Desk {
                         .h(px(46.))
                         .px(px(20.))
                         .child(title)
-                        .child(icon(Icon::Arrow, 18.))
+                        .child(icon(Icon::ArrowRight, 18.))
                         .when(available, |b| {
                             b.on_click(cx.listener(move |this, _, window, cx| {
                                 if step == 2 {

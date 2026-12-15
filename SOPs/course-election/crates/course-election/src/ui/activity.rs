@@ -1,6 +1,6 @@
 use super::{Desk, dialogs::Dialog, style::*};
 use course_election_core::protocol::{IntentView, Phase, Trigger};
-use gpui::{Context, Div, div, prelude::*, px, rgb};
+use gpui_kit::{Context, Div, div, prelude::*, px, rgb};
 use std::time::Duration;
 
 impl Desk {

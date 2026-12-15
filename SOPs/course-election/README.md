@@ -99,10 +99,12 @@ Cargo 虚拟工作区统一管理版本、公共依赖、构建配置和锁文�
 
 | 成员 | 职责 |
 | --- | --- |
-| [course-election](crates/course-election/src/) | GPUI 视图、离线目录、表单校验、学期推算和本地 HTTP 客户端 |
+| [course-election](crates/course-election/src/) | GPUI Kit 桌面界面、离线目录、表单校验、学期推算和本地 HTTP 客户端 |
 | [course-election-core](crates/course-election-core/src/) | 共享协议、课程模型、名额计算、缓存读写和时间工具 |
 | [course-election-login](crates/course-election-login/src/) | 凭据解析、登录跳转、CAS 表单、验证码和多因素认证 |
 | [course-electiond](crates/course-electiond/src/) | 凭据路径、登录触发、教务会话验证与持久化、教务请求和任务执行 |
+
+桌面端用 `gpui-kit` 提供输入框、复选框、图标和滚动条。[style.rs](crates/course-election/src/ui/style.rs) 集中定义主题、按钮和插画。课程目录使用 GPUI 虚拟列表，只渲染可见行。[周课表](crates/course-election/src/ui/timetable.rs) 按星期和节次布局，同一时段可以显示多个教学班。
 
 GUI 通过 Unix socket 连接服务，每 2 秒查询一次本地状态、任务和日志。读取缓存、等待 HTTP 响应和写出 HTML 均在界面线程之外完成。浏览其他轮次的缓存只影响当前窗口。提交任务时，GUI 会带上确认时的轮次 ID。如果其他客户端已切换服务轮次，服务将拒绝登记该任务。
 

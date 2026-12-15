@@ -1,20 +1,20 @@
 use super::{Desk, style::*};
 use crate::{catalog::DAYS, client::schedule_path, plan::Action, semester};
 use course_election_core::protocol::{IntentView, Maintenance};
-use gpui::{Context, Div, Entity, Window, div, prelude::*, px, relative, rgb, rgba};
-use gpui_widgets::TextInput;
+use gpui_kit::component::{checkbox::Checkbox, input::InputState};
+use gpui_kit::{Context, Div, Entity, Window, div, prelude::*, px, relative, rgb, rgba};
 
 pub(super) enum Dialog {
     Service,
-    Rounds(Entity<TextInput>),
+    Rounds(Entity<InputState>),
     Day,
     Week(usize),
     Plan(Plan),
     Confirm(Maintenance),
     Cancel(IntentView),
     Export {
-        term: Entity<TextInput>,
-        path: Entity<TextInput>,
+        term: Entity<InputState>,
+        path: Entity<InputState>,
     },
     Message(String),
 }
@@ -23,25 +23,27 @@ pub(super) struct Plan {
     profile: String,
     id: i64,
     action: Action,
-    at: Entity<TextInput>,
-    attempts: Entity<TextInput>,
-    interval: Entity<TextInput>,
-    timeout: Entity<TextInput>,
+    at: Entity<InputState>,
+    attempts: Entity<InputState>,
+    interval: Entity<InputState>,
+    timeout: Entity<InputState>,
     dry_run: bool,
 }
 
-fn input(initial: &str, hint: &'static str, cx: &mut Context<Desk>) -> Entity<TextInput> {
+fn input(
+    initial: &str,
+    hint: &'static str,
+    window: &mut Window,
+    cx: &mut Context<Desk>,
+) -> Entity<InputState> {
     cx.new(|cx| {
-        let mut input = TextInput::new(cx)
-            .bare(true)
-            .font_size(15.)
-            .placeholder(hint);
-        input.set_text_silent(initial.to_owned(), cx);
-        input
+        InputState::new(window, cx)
+            .placeholder(hint)
+            .default_value(initial.to_owned())
     })
 }
 
-fn form_field(title: &'static str, text: &Entity<TextInput>) -> Div {
+fn form_field(title: &'static str, text: &Entity<InputState>) -> Div {
     col()
         .gap(px(6.))
         .flex_1()
@@ -52,7 +54,7 @@ fn form_field(title: &'static str, text: &Entity<TextInput>) -> Div {
 
 impl Desk {
     pub(super) fn open_rounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let id = input("", "手动输入轮次 ID", cx);
+        let id = input("", "手动输入轮次 ID", window, cx);
         self.show(Dialog::Rounds(id), window, cx);
     }
 
@@ -67,10 +69,10 @@ impl Desk {
             profile: self.browser.catalog.profile.clone(),
             id,
             action,
-            at: input("", "留空立即提交，或填写 14:30:00", cx),
-            attempts: input("1", "尝试次数", cx),
-            interval: input("500ms", "500ms", cx),
-            timeout: input("30m", "30m", cx),
+            at: input("", "留空立即提交，或填写 14:30:00", window, cx),
+            attempts: input("1", "尝试次数", window, cx),
+            interval: input("500ms", "500ms", window, cx),
+            timeout: input("30m", "30m", window, cx),
             dry_run: true,
         };
         self.show(Dialog::Plan(plan), window, cx);
@@ -78,8 +80,8 @@ impl Desk {
 
     pub(super) fn open_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let default = semester::resolve_semester_id(None);
-        let term = input(default.as_deref().unwrap_or(""), "数字学期 ID", cx);
-        let path = input("", "默认保存为 class-schedule-学期ID.html", cx);
+        let term = input(default.as_deref().unwrap_or(""), "数字学期 ID", window, cx);
+        let path = input("", "默认保存为 class-schedule-学期ID.html", window, cx);
         self.show(Dialog::Export { term, path }, window, cx);
         self.validation = default.err().map(|e| e.to_string());
     }
@@ -150,7 +152,7 @@ impl Desk {
                                 button("close-dialog", Tone::Plain)
                                     .size(px(34.))
                                     .p_0()
-                                    .child(icon(Icon::Close, 20.))
+                                    .child(icon(Icon::X, 20.))
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.close(window, cx)),
                                     ),
@@ -227,25 +229,12 @@ impl Desk {
             body = body
                 .child(form_field("最长监控时间 · 0s 表示不限时", &plan.timeout))
                 .child(
-                    button("dry-run", Tone::Plain)
-                        .justify_start()
-                        .px_0()
-                        .child(
-                            row()
-                                .size(px(20.))
-                                .justify_center()
-                                .border_1()
-                                .border_color(rgb(INK))
-                                .when(plan.dry_run, |b| {
-                                    b.bg(rgb(BLUE))
-                                        .text_color(rgb(WHITE))
-                                        .child(icon(Icon::Check, 16.))
-                                }),
-                        )
-                        .child("仅观察，不提交选课")
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    Checkbox::new("dry-run")
+                        .checked(plan.dry_run)
+                        .label("仅观察，不提交选课")
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
                             if let Some(Dialog::Plan(plan)) = &mut this.dialog {
-                                plan.dry_run = !plan.dry_run;
+                                plan.dry_run = *checked;
                             }
                             cx.notify();
                         })),
@@ -320,10 +309,10 @@ impl Desk {
             return;
         }
         match plan.action.trigger(
-            plan.at.read(cx).text(),
-            plan.attempts.read(cx).text(),
-            plan.interval.read(cx).text(),
-            plan.timeout.read(cx).text(),
+            &plan.at.read(cx).value(),
+            &plan.attempts.read(cx).value(),
+            &plan.interval.read(cx).value(),
+            &plan.timeout.read(cx).value(),
             plan.dry_run,
         ) {
             Ok(trigger) => {
@@ -372,8 +361,8 @@ impl Desk {
 
     fn export_panel(
         &self,
-        term: &Entity<TextInput>,
-        path: &Entity<TextInput>,
+        term: &Entity<InputState>,
+        path: &Entity<InputState>,
         cx: &Context<Self>,
     ) -> Div {
         let available =
@@ -394,7 +383,11 @@ impl Desk {
                     .child(
                         action("choose-path", "浏览…", Tone::Outline)
                             .h(px(40.))
-                            .on_click(cx.listener(|this, _, _, cx| this.pick_export_path(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.pick_export_path(window, cx)
+                                }),
+                            ),
                     ),
             )
             .child(label(
@@ -421,19 +414,19 @@ impl Desk {
             )
     }
 
-    fn pick_export_path(&mut self, cx: &mut Context<Self>) {
+    fn pick_export_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Dialog::Export { term, path }) = &self.dialog else {
             return;
         };
         let Ok(directory) = std::env::current_dir() else {
             return;
         };
-        let name = format!("class-schedule-{}.html", term.read(cx).text().trim());
+        let name = format!("class-schedule-{}.html", term.read(cx).value().trim());
         let choose = cx.prompt_for_new_path(&directory, Some(&name));
         let field = path.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let choice = choose.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 let Some(Dialog::Export { path, .. }) = &this.dialog else {
                     return;
                 };
@@ -443,7 +436,7 @@ impl Desk {
                 match choice {
                     Ok(Ok(Some(selected))) => {
                         field.update(cx, |input, cx| {
-                            input.set_text_silent(selected.display().to_string(), cx)
+                            input.set_value(selected.display().to_string(), window, cx)
                         });
                         this.validation = None;
                     }
@@ -461,8 +454,8 @@ impl Desk {
             return;
         };
         let result =
-            semester::resolve_semester_id(Some(term.read(cx).text())).and_then(|semester| {
-                let output = schedule_path(&semester, path.read(cx).text())?;
+            semester::resolve_semester_id(Some(&term.read(cx).value())).and_then(|semester| {
+                let output = schedule_path(&semester, &path.read(cx).value())?;
                 Ok((semester, output))
             });
         match result {

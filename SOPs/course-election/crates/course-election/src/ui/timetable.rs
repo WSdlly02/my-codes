@@ -1,7 +1,7 @@
 use super::{Desk, Page, dialogs::Dialog, style::*};
 use crate::catalog::{DAYS, weeks};
 use course_election_core::model::{ArrangeInfo, Lesson};
-use gpui::{Context, Div, div, prelude::*, px, rgb};
+use gpui_kit::{Context, Div, div, prelude::*, px, rgb};
 use std::collections::BTreeMap;
 
 type Slot<'a> = (&'a Lesson, &'a ArrangeInfo);
@@ -223,7 +223,7 @@ fn week_controls(week: Option<usize>, last: usize, cx: &Context<Desk>) -> Div {
         .gap(px(8.))
         .child(step(
             "prev-week",
-            Icon::Left,
+            Icon::ChevronLeft,
             current > 0,
             current.saturating_sub(1),
         ))
@@ -231,12 +231,17 @@ fn week_controls(week: Option<usize>, last: usize, cx: &Context<Desk>) -> Div {
             button("week", Tone::Ink)
                 .w(px(126.))
                 .child(week.map_or_else(|| "全部周次".into(), |w| format!("第 {w} 周")))
-                .child(icon(Icon::Down, 15.))
+                .child(icon(Icon::ChevronDown, 15.))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.show(Dialog::Week(last), window, cx)
                 })),
         )
-        .child(step("next-week", Icon::Right, current < last, current + 1))
+        .child(step(
+            "next-week",
+            Icon::ChevronRight,
+            current < last,
+            current + 1,
+        ))
 }
 
 fn meeting(
@@ -244,7 +249,7 @@ fn meeting(
     lesson: &Lesson,
     a: &ArrangeInfo,
     cx: &Context<Desk>,
-) -> gpui::Stateful<Div> {
+) -> gpui_kit::Stateful<Div> {
     let id = lesson.id;
     let color = [BLUE, INK, RED][id.unsigned_abs() as usize % 3];
     col()
@@ -268,7 +273,7 @@ fn meeting(
         ))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.navigate(Page::Courses, window, cx);
-            this.reset_filters(cx);
+            this.reset_filters(window, cx);
             this.browser.filter(Some(id));
         }))
 }

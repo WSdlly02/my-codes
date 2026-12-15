@@ -16,18 +16,14 @@ use crate::{
 };
 use course_election_core::protocol::{IntentView, LogEvent, Status};
 use dialogs::Dialog;
-use gpui::{
-    ClipboardItem, Context, Entity, FocusHandle, ScrollStrategy, UniformListScrollHandle, Window,
-    prelude::*, rgb,
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::{
+    AsyncWindowContext, ClipboardItem, Context, Entity, FocusHandle, ScrollStrategy,
+    UniformListScrollHandle, Window, prelude::*,
 };
-use gpui_widgets::TextInput;
 use std::collections::{HashSet, VecDeque};
 
-pub fn init_theme() {
-    gpui_widgets::theme::set_theme(gpui_widgets::Theme::light());
-    gpui_widgets::theme::set_accent(rgb(style::BLUE));
-    gpui_widgets::theme::update(|tokens| tokens.color_text_placeholder = rgb(style::MUTED).into());
-}
+pub use style::init_theme;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -157,7 +153,8 @@ pub struct Desk {
     dialog: Option<Dialog>,
     validation: Option<String>,
     notice: Option<Notice>,
-    search: Entity<TextInput>,
+    search: Entity<InputState>,
+    window: AsyncWindowContext,
     browser: Browser,
     service: Service,
     week: Option<usize>,
@@ -165,18 +162,17 @@ pub struct Desk {
 
 impl Desk {
     pub fn new(client: Client, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let changed = cx.listener(|this, text: &str, _, cx| {
-            this.browser.query = text.to_owned();
-            this.browser.filter(None);
-            cx.notify();
-        });
         let search = cx.new(|cx| {
-            TextInput::new(cx)
-                .bare(true)
-                .font_size(15.)
-                .placeholder("搜索课程、课程序号、教师或教学班 ID")
-                .on_change(changed)
+            InputState::new(window, cx).placeholder("搜索课程、课程序号、教师或教学班 ID")
         });
+        cx.subscribe(&search, |this, field, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.browser.query = field.read(cx).value().to_string();
+                this.browser.filter(None);
+                cx.notify();
+            }
+        })
+        .detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut desk = Self {
@@ -184,6 +180,7 @@ impl Desk {
             focus,
             overlay: cx.focus_handle(),
             search,
+            window: window.to_async(cx),
             page: Page::Courses,
             dialog: None,
             validation: None,
@@ -197,9 +194,9 @@ impl Desk {
         desk
     }
 
-    fn reset_filters(&mut self, cx: &mut Context<Self>) {
+    fn reset_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search
-            .update(cx, |input, cx| input.set_text_silent("", cx));
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.browser.query.clear();
         self.browser.filter = Filter::All;
         self.browser.day = None;

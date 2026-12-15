@@ -4,7 +4,7 @@ use crate::{
     plan::Action,
 };
 use course_election_core::{model::Lesson, protocol::Maintenance};
-use gpui::{Context, Div, div, prelude::*, px, relative, rgb};
+use gpui_kit::{Context, Div, div, prelude::*, px, relative, rgb};
 
 impl Desk {
     pub(super) fn inspector(&self, compact: bool, cx: &Context<Self>) -> Div {
@@ -186,7 +186,7 @@ impl Desk {
                         row()
                             .gap(px(9.))
                             .text_color(rgb(MUTED))
-                            .child(icon(Icon::Pin, 16.))
+                            .child(icon(Icon::MapPin, 16.))
                             .child(label(display(&a.rooms), 14., MUTED).flex_1()),
                     )
             }))
@@ -209,7 +209,7 @@ impl Desk {
             )
     }
 
-    pub(super) fn connection_button(&self, cx: &Context<Self>) -> gpui::Stateful<Div> {
+    pub(super) fn connection_button(&self, cx: &Context<Self>) -> gpui_kit::Stateful<Div> {
         let profile = self.browser.catalog.profile.clone();
         let service = &self.service;
         let title = if !service.online() {
@@ -227,7 +227,7 @@ impl Desk {
             .flex_1()
             .h(px(44.))
             .child(title)
-            .child(icon(Icon::Arrow, 18.))
+            .child(icon(Icon::ArrowRight, 18.))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if !this.service.online() || this.service.needs_login() {
                     this.show(Dialog::Service, window, cx);

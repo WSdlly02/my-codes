@@ -1,11 +1,11 @@
 use super::{Desk, Page, dialogs::Dialog, style::*};
-use gpui::{Context, Div, Focusable, KeyDownEvent, Window, div, prelude::*, px, rgb};
+use gpui_kit::{Context, Div, Focusable, KeyDownEvent, Window, div, prelude::*, px, rgb};
 
 const TABS: [(Page, Icon, &str); 4] = [
-    (Page::Courses, Icon::Book, "课程目录"),
+    (Page::Courses, Icon::BookOpen, "课程目录"),
     (Page::Timetable, Icon::Calendar, "我的课表"),
-    (Page::Tasks, Icon::Tasks, "任务中心"),
-    (Page::Logs, Icon::Logs, "运行日志"),
+    (Page::Tasks, Icon::ListChecks, "任务中心"),
+    (Page::Logs, Icon::FileText, "运行日志"),
 ];
 
 impl Desk {
@@ -40,7 +40,7 @@ impl Desk {
             }
             "r" if key.modifiers.control => self.reload(cx),
             "escape" if self.page == Page::Courses => {
-                self.reset_filters(cx);
+                self.reset_filters(window, cx);
                 self.focus.focus(window, cx);
             }
             "down" | "up" if self.page == Page::Courses => {
@@ -119,7 +119,7 @@ impl Desk {
                     .px(px(10.))
                     .child(dot(tone))
                     .child(status)
-                    .child(icon(Icon::Down, 15.))
+                    .child(icon(Icon::ChevronDown, 15.))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.show(Dialog::Service, window, cx)),
                     ),
@@ -199,7 +199,7 @@ impl Desk {
                     button("dismiss", Tone::Plain)
                         .size(px(26.))
                         .p_0()
-                        .child(icon(Icon::Close, 14.))
+                        .child(icon(Icon::X, 14.))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.notice = None;
                             cx.notify()
@@ -215,7 +215,7 @@ impl Desk {
                     .text_color(rgb(MUTED))
                     .hover(|s| s.text_color(rgb(BLUE)))
                     .text_size(px(12.))
-                    .child(icon(Icon::Refresh, 14.))
+                    .child(icon(Icon::RefreshCw, 14.))
                     .child("重读缓存")
                     .child(mono("Ctrl R", 11., MUTED))
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
@@ -241,7 +241,6 @@ impl Render for Desk {
             .relative()
             .size_full()
             .overflow_hidden()
-            .font_family("Sarasa UI SC")
             .text_size(px(15.))
             .text_color(rgb(INK))
             .bg(rgb(PAPER))

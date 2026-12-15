@@ -1,13 +1,13 @@
 use super::{Desk, Filter, dialogs::Dialog, style::*};
 use crate::catalog::{DAYS, day_time};
 use course_election_core::protocol::Maintenance;
-use gpui::{Context, Div, Focusable, Stateful, div, prelude::*, px, rgb, uniform_list};
-use gpui_widgets::Scrollbar;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::{Context, Div, Stateful, div, prelude::*, px, rgb, uniform_list};
 
 impl Desk {
     pub(super) fn courses(&self, compact: bool, cx: &Context<Self>) -> Div {
         let browser = &self.browser;
-        let scroll = browser.scroll.0.borrow().base_handle.clone();
+
         let mut left = col()
             .flex_1()
             .min_w_0()
@@ -15,7 +15,7 @@ impl Desk {
             .pt(px(22.))
             .px(px(if compact { 20. } else { 32. }))
             .child(self.round_bar(browser.filter == Filter::Selected, cx))
-            .child(self.search_bar(cx))
+            .child(self.search_bar())
             .child(self.filter_bar(cx))
             .child(table_header(compact));
         if browser.visible.is_empty() {
@@ -39,7 +39,7 @@ impl Desk {
                         .flex_1()
                         .h_full(),
                     )
-                    .child(Scrollbar::vertical("course-scroll", scroll).thumb_color(rgb(MUTED))),
+                    .vertical_scrollbar(&browser.scroll),
             );
         }
 
@@ -92,7 +92,7 @@ impl Desk {
                         .flex_none(),
                     )
                     .child(bold(title, 18., INK).min_w_0().truncate())
-                    .child(icon(Icon::Down, 18.))
+                    .child(icon(Icon::ChevronDown, 18.))
                     .on_click(cx.listener(|this, _, window, cx| this.open_rounds(window, cx))),
             )
             .when(active, |bar| {
@@ -105,7 +105,7 @@ impl Desk {
                             Tone::Disabled
                         },
                     )
-                    .child(icon(Icon::Refresh, 16.))
+                    .child(icon(Icon::RefreshCw, 16.))
                     .child(if selected {
                         "同步已选"
                     } else {
@@ -128,43 +128,22 @@ impl Desk {
             })
     }
 
-    fn search_bar(&self, cx: &Context<Self>) -> Div {
-        row()
-            .h(px(48.))
-            .flex_none()
-            .mt(px(18.))
-            .px(px(14.))
-            .gap(px(12.))
-            .bg(rgb(WHITE))
-            .border_1()
-            .border_color(rgb(INK))
-            .child(icon(Icon::Search, 21.))
-            .child(Editor(self.search.clone()))
-            .when(self.browser.query.is_empty(), |bar| {
-                bar.child(
-                    mono("Ctrl F", 12., MUTED)
-                        .border_1()
-                        .border_color(rgb(LINE))
-                        .px(px(6.))
-                        .py(px(2.)),
-                )
-            })
-            .when(!self.browser.query.is_empty(), |bar| {
-                bar.child(
-                    button("clear-search", Tone::Plain)
-                        .size(px(28.))
-                        .p_0()
-                        .child(icon(Icon::Close, 16.))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.search
-                                .update(cx, |text, cx| text.set_text_silent("", cx));
-                            this.browser.query.clear();
-                            this.browser.filter(None);
-                            this.search.focus_handle(cx).focus(window, cx);
-                            cx.notify();
-                        })),
-                )
-            })
+    fn search_bar(&self) -> Div {
+        row().flex_none().mt(px(18.)).child(
+            field(&self.search)
+                .min_h(px(48.))
+                .prefix(icon(Icon::Search, 21.))
+                .cleanable(true)
+                .when(self.browser.query.is_empty(), |bar| {
+                    bar.suffix(
+                        mono("Ctrl F", 12., MUTED)
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .px(px(6.))
+                            .py(px(2.)),
+                    )
+                }),
+        )
     }
 
     fn filter_bar(&self, cx: &Context<Self>) -> Div {
@@ -201,7 +180,7 @@ impl Desk {
                     .h(px(32.))
                     .px(px(8.))
                     .child(browser.day.map_or("全部日期", |day| DAYS[day as usize - 1]))
-                    .child(icon(Icon::Down, 15.))
+                    .child(icon(Icon::ChevronDown, 15.))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.show(Dialog::Day, window, cx)),
                     ),
@@ -357,16 +336,15 @@ impl Desk {
                     || self.browser.day.is_some()
                     || self.browser.filter != Filter::All,
                 |body| {
-                    body.child(
-                        action("reset", "清除筛选", Tone::Outline)
-                            .on_click(cx.listener(|this, _, _, cx| this.reset_filters(cx))),
-                    )
+                    body.child(action("reset", "清除筛选", Tone::Outline).on_click(
+                        cx.listener(|this, _, window, cx| this.reset_filters(window, cx)),
+                    ))
                 },
             )
     }
 }
 
-fn time_width(compact: bool) -> gpui::Pixels {
+fn time_width(compact: bool) -> gpui_kit::Pixels {
     px(if compact { 110. } else { 154. })
 }
 

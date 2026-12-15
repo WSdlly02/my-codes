@@ -3,8 +3,8 @@ use course_election_core::{
     protocol::{Maintenance, Status},
     time::{format_age, now_ms},
 };
-use gpui::{Context, Div, Entity, Window, prelude::*, px, rgb};
-use gpui_widgets::TextInput;
+use gpui_kit::component::input::InputState;
+use gpui_kit::{Context, Div, Entity, Window, prelude::*, px, rgb};
 
 impl Desk {
     pub(super) fn service_panel(&self, cx: &Context<Self>) -> Div {
@@ -185,7 +185,7 @@ impl Desk {
             )
     }
 
-    pub(super) fn rounds_panel(&self, input: &Entity<TextInput>, cx: &Context<Self>) -> Div {
+    pub(super) fn rounds_panel(&self, input: &Entity<InputState>, cx: &Context<Self>) -> Div {
         let rounds = &self.browser.rounds;
         let online =
             self.service.online() && !self.service.lost_login() && self.service.busy.is_none();
@@ -202,7 +202,7 @@ impl Desk {
                     .child(label("浏览缓存不会切换服务正在使用的轮次。", 14., MUTED).flex_1())
                     .child(
                         button("sync-profiles", tone)
-                            .child(icon(Icon::Refresh, 16.))
+                            .child(icon(Icon::RefreshCw, 16.))
                             .child("同步轮次")
                             .when(online, |b| {
                                 b.on_click(cx.listener(|this, _, _, cx| {
@@ -305,7 +305,7 @@ impl Desk {
                 action("enter-id", "进入轮次", tone).when(online, |b| {
                     b.on_click(cx.listener(|this, _, window, cx| {
                         if let Some(Dialog::Rounds(input)) = &this.dialog {
-                            let id = input.read(cx).text().trim().to_owned();
+                            let id = input.read(cx).value().trim().to_owned();
                             this.choose_round(id, window, cx);
                         }
                     }))

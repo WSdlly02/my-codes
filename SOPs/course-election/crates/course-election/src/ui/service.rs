@@ -5,7 +5,7 @@ use course_election_core::{
     cache,
     protocol::{Command, Maintenance, Phase, Response, Spec, Trigger},
 };
-use gpui::{Context, prelude::*};
+use gpui_kit::{Context, prelude::*};
 use std::{path::PathBuf, time::Duration};
 
 impl Desk {
@@ -23,27 +23,29 @@ impl Desk {
                 .unwrap_or_default();
             (rounds, data)
         });
-        cx.spawn(async move |this, cx| {
-            let (rounds, data) = load.await;
-            let _ = this.update(cx, |this, cx| {
-                if generation != this.browser.generation {
-                    return;
-                }
-                this.browser.loading = false;
-                let changed = this.browser.catalog.profile != data.profile;
-                let current = this.browser.current_id();
-                this.browser.rounds = rounds;
-                this.browser.catalog = data;
-                if changed {
-                    this.week = None;
-                    this.reset_filters(cx);
-                } else {
-                    this.browser.filter(current);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        let this = cx.weak_entity();
+        self.window
+            .spawn(async move |cx| {
+                let (rounds, data) = load.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if generation != this.browser.generation {
+                        return;
+                    }
+                    this.browser.loading = false;
+                    let changed = this.browser.catalog.profile != data.profile;
+                    let current = this.browser.current_id();
+                    this.browser.rounds = rounds;
+                    this.browser.catalog = data;
+                    if changed {
+                        this.week = None;
+                        this.reset_filters(window, cx);
+                    } else {
+                        this.browser.filter(current);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         cx.notify();
     }
 

@@ -6,7 +6,7 @@ mod ui;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
-use gpui::{
+use gpui_kit::{
     App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
 use std::path::PathBuf;
@@ -37,32 +37,36 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
     let client = client::Client::new(runtime.handle().clone())?;
-    gpui_platform::application().run(move |cx: &mut App| {
-        gpui_widgets::text_input::bind_keys(cx);
-        ui::init_theme();
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(960.), px(640.))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("海大选课".into()),
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            gpui_kit::component::set_locale("zh-CN");
+            ui::init_theme(cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(960.), px(640.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("海大选课".into()),
+                        ..Default::default()
+                    }),
+                    app_id: Some("course-election".into()),
                     ..Default::default()
-                }),
-                app_id: Some("course-election".into()),
-                ..Default::default()
-            },
-            move |window, cx| cx.new(|cx| ui::Desk::new(client, window, cx)),
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+                },
+                cx,
+                move |window, cx| cx.new(|cx| ui::Desk::new(client, window, cx)),
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
     Ok(())
 }
 
