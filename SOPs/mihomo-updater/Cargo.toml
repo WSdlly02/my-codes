@@ -14,7 +14,7 @@ path = "src/bin/updater.rs"
 [dependencies]
 anyhow = "1"
 axum = "0.8"
-blake3 = "1.8.7"
+blake3 = "1.8.9"
 futures = "0.3"
 regex = "1"
 reqwest = { version = "0.13" }
@@ -35,7 +35,7 @@ tokio = {
     "time",
   ]
 }
-toml = "1.1"
+toml = "1.2"
 tracing = "0.1"
 url = "2"
 
