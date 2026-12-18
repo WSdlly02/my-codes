@@ -12,8 +12,8 @@ lettre = {
   version = "0.11",
   default-features = false,
   features = [
+    "aws-lc-rs",
     "builder",
-    "ring",
     "rustls",
     "smtp-transport",
     "webpki-roots",
