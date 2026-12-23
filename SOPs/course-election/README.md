@@ -110,7 +110,9 @@ GUI 通过 Unix socket 连接服务，每 2 秒查询一次本地状态、任务
 
 [Runtime](crates/course-electiond/src/runtime/mod.rs) 为每个任务创建独立的 [Intent](crates/course-electiond/src/runtime/intent.rs)。定时任务提前 5 秒尝试预热连接。空位监控只响应开始等待后的新读数。所有维护操作和提交经 [Executor](crates/course-electiond/src/runtime/executor.rs) 串行处理，名额读取可与提交并行。排在切换轮次之后的旧轮次提交会在发送前被拒绝。
 
-[Session](crates/course-electiond/src/http.rs) 在同一页面下跨任务复用 `elecSessionTime`。进入轮次、同步课程或同步已选会重新打开页面。预热只请求轮次列表入口。提交遇到明确的多页面冲突时，执行器会令旧页面失效，必要时重新准备。连接池空闲超时 60 秒，HTTP/2 每 10 秒发送 PING，5 秒未响应时丢弃连接。历史网络测量见[选课路径实测](docs/selection-path-study-2026-09-22.md)。
+[Session](crates/course-electiond/src/http.rs) 在同一页面下跨任务复用 `elecSessionTime`。进入轮次、同步课程或同步已选会重新打开页面。提交遇到明确的多页面冲突时，执行器会令旧页面失效，必要时重新准备。历史网络测量见[选课路径实测](docs/selection-path-study-2026-09-22.md)。
+
+daemon 访问教务系统和 CAS 时，建连最多等待 30 秒，单次请求最多 60 秒，包含建连和读取响应正文。登录跳转、GET 重试各自计时，整个操作可能超过 60 秒。定时任务的预热只请求轮次列表入口，限时 2 秒。连接池空闲超时为 60 秒，HTTP/2 每 10 秒发送 PING，等待应答最多 30 秒。
 
 ## 验证
 

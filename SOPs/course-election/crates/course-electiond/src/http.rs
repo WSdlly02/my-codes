@@ -16,9 +16,7 @@ use crate::parser::{
     selection_session_expired,
 };
 use crate::session_cache::{SavedCookie, save_cookies};
-use crate::support::{
-    BASE_URL, DEFAULT_TIMEOUT_SECS, RETRY_ATTEMPTS, should_retry_status, urlencoding,
-};
+use crate::support::{BASE_URL, RETRY_ATTEMPTS, should_retry_status, urlencoding};
 use course_election_core::cache::{
     load_count_snapshot, save_channel_cache, save_count_snapshot, save_mapping_cache,
 };
@@ -177,14 +175,14 @@ impl Session {
     fn client_builder(jar: Arc<PersistedCookieJar>) -> reqwest::ClientBuilder {
         Client::builder()
             .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
-            .connect_timeout(Duration::from_secs(5))
+            // CAS and JWXT share this budget per request, including the response body.
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(60))
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_max_idle_per_host(2)
-            // A busy HTTP/2 connection is never idle, so without pings a silently dead one
-            // keeps timing out every request. Pings drop it within ~15s instead.
+            // Probe busy connections too, but tolerate a delayed PING acknowledgement.
             .http2_keep_alive_interval(Duration::from_secs(10))
-            .http2_keep_alive_timeout(Duration::from_secs(5))
+            .http2_keep_alive_timeout(Duration::from_secs(30))
             .http2_keep_alive_while_idle(true)
             .redirect(reqwest::redirect::Policy::none())
             .cookie_provider(jar)
@@ -340,6 +338,7 @@ pub(crate) async fn refresh_course_data(
 
 pub(crate) async fn prewarm(session: &Session) -> Result<()> {
     // defaultPage changes the server-side election token, even if we cancel locally.
+    // This optional probe runs on the executor only five seconds before a timed submission.
     let response = session
         .client()
         .get(format!("{BASE_URL}/stdElectCourse.action"))

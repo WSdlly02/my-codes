@@ -1,9 +1,7 @@
 {
   description = "WSdlly02's Code Library";
 
-  inputs = {
-    nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
-  };
+  inputs.nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.xz";
 
   outputs =
     inputs:
@@ -34,11 +32,7 @@
           // config;
           overlays = [ inputs.self.overlays.default ] ++ overlays;
         };
-      overlays.default =
-        final: _prev:
-        import ./Nix/pkgs {
-          pkgs = final;
-        };
+      overlays.default = final: _prev: import ./Nix/pkgs { pkgs = final; };
     }
     // forExposedSystems (
       system:

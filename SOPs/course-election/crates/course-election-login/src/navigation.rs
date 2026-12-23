@@ -24,7 +24,8 @@ impl Navigation {
             .get(format!("{JWXT_BASE}/home.action"))
             .send()
             .await
-            .map_err(reqwest::Error::without_url)?;
+            .map_err(reqwest::Error::without_url)
+            .context("请求教务登录入口失败")?;
         self.follow(response).await
     }
 

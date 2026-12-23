@@ -3,6 +3,7 @@
 
 Run after cargo build -p course-electiond: python3 tests/daemon_path.py
 """
+
 import http.server
 import json
 from pathlib import Path
@@ -41,19 +42,30 @@ class Reply(http.server.BaseHTTPRequestHandler):
             data = "var lessonJSONs=[{id:105,code:'ABC',no:'ABC_001',name:'Test'}];"
         elif "defaultPage" in url.path:
             server.token += 1
-            data = fixture.page(str(server.token)) + '<script>var electedIds={};electedIds["l105"]=true;</script>'
-        elif server.login_lost and ("queryStdCount" in url.path or "batchOperator" in url.path):
+            data = (
+                fixture.page(str(server.token))
+                + '<script>var electedIds={};electedIds["l105"]=true;</script>'
+            )
+        elif server.login_lost and (
+            "queryStdCount" in url.path or "batchOperator" in url.path
+        ):
             self.send_response(302)
-            location = ("https://ng.shmtu.edu.cn/wengine-auth/login?from=fixture"
-                        if "queryStdCount" in url.path else "https://sso.shmtu.edu.cn/cas/login?service=fixture")
+            location = (
+                "https://ng.shmtu.edu.cn/wengine-auth/login?from=fixture"
+                if "queryStdCount" in url.path
+                else "https://sso.shmtu.edu.cn/cas/login?service=fixture"
+            )
             self.send_header("Location", location)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
         elif "queryStdCount" in url.path:
             count = 1 if server.full else 0
-            data = "window.lessonId2Counts={" + ",".join(
-                f"'{i}':{{sc:{count},lc:1,wc:0}}" for i in range(101, 111)) + "};"
+            data = (
+                "window.lessonId2Counts={"
+                + ",".join(f"'{i}':{{sc:{count},lc:1,wc:0}}" for i in range(101, 111))
+                + "};"
+            )
         elif "batchOperator" in url.path:
             server.post_times.append(time.time())
             operator = urllib.parse.parse_qs(body)["operator0"][0]
@@ -99,42 +111,79 @@ def main():
                     return rpc({"command": "maintenance", "op": op, **fields})
 
                 def watch(lesson):
-                    spec = {"lesson": str(lesson), "kind": "watch", "timeout_ms": 60000, "dry_run": False}
+                    spec = {
+                        "lesson": str(lesson),
+                        "kind": "watch",
+                        "timeout_ms": 60000,
+                        "dry_run": False,
+                    }
                     return rpc({"command": "add", "spec": spec, "wait": False})["id"]
 
                 def fire(lesson, select=True, attempts=1, at_ms=None):
-                    spec = {"lesson": str(lesson), "kind": "fire", "select": select, "at_ms": at_ms, "attempts": attempts, "interval_ms": 300}
-                    return rpc({"command": "add", "spec": spec, "wait": True})["progress"]
+                    spec = {
+                        "lesson": str(lesson),
+                        "kind": "fire",
+                        "select": select,
+                        "at_ms": at_ms,
+                        "attempts": attempts,
+                        "interval_ms": 300,
+                    }
+                    return rpc({"command": "add", "spec": spec, "wait": True})[
+                        "progress"
+                    ]
 
                 def running(i):
                     return i in [j["id"] for j in rpc({"command": "jobs"})]
 
                 def ended(i, phase):
-                    return any(f"意图 {i} 结束：{phase}" in e["message"] for e in rpc({"command": "logs"})["events"])
+                    return any(
+                        f"意图 {i} 结束：{phase}" in e["message"]
+                        for e in rpc({"command": "logs"})["events"]
+                    )
 
                 def posts():
-                    return sum(row[0] == "POST" and "batchOperator" in row[1] for row in proxy.log)
+                    return sum(
+                        row[0] == "POST" and "batchOperator" in row[1]
+                        for row in proxy.log
+                    )
 
                 def reads():
                     return sum("queryStdCount" in row[1] for row in proxy.log)
 
                 second = subprocess.run(daemon_cmd, capture_output=True, timeout=5)
-                assert second.returncode != 0 and rpc({"command": "status"})["profile"] is None
+                assert (
+                    second.returncode != 0
+                    and rpc({"command": "status"})["profile"] is None
+                )
                 schedule = maintain("export_schedule", semester="415")
-                assert schedule == {"semester": "415", "html": "<table>fixture schedule</table>"}
+                assert schedule == {
+                    "semester": "415",
+                    "html": "<table>fixture schedule</table>",
+                }
                 assert rpc({"command": "status"})["profile"] is None
                 maintain("use_profile", id="3112")
                 maintain("sync_courses")
                 maintain("sync_selected")
 
                 # A dialog opened before another client switched rounds cannot act on the new one.
-                add = {"command": "add", "profile": "3113", "wait": False,
-                       "spec": {"lesson": "105", "kind": "watch", "timeout_ms": 30000, "dry_run": True}}
+                add = {
+                    "command": "add",
+                    "profile": "3113",
+                    "wait": False,
+                    "spec": {
+                        "lesson": "105",
+                        "kind": "watch",
+                        "timeout_ms": 30000,
+                        "dry_run": True,
+                    },
+                }
                 assert "3112" in fixture.post(socket_path, add, 409)
                 assert not rpc({"command": "jobs"}) and not posts()
                 add["profile"] = "3112"
                 observed = rpc(add)
-                assert rpc({"command": "job", "id": observed["id"]})["profile"] == "3112"
+                assert (
+                    rpc({"command": "job", "id": observed["id"]})["profile"] == "3112"
+                )
                 rpc({"command": "cancel", "id": observed["id"]})
                 until(lambda: not running(observed["id"]))
 
@@ -143,7 +192,9 @@ def main():
                 until(lambda: reads() >= 2)
                 before = reads()
                 time.sleep(3.2)
-                assert reads() - before <= 4, "one shared read per poll, not one per watch"
+                assert (
+                    reads() - before <= 4
+                ), "one shared read per poll, not one per watch"
                 assert posts() == 0
 
                 # Cancel stops waiting; a handed-off POST still completes and is recorded.
@@ -153,8 +204,11 @@ def main():
                 proxy.full, proxy.delay = False, 1.5
                 until(lambda: posts() == 1)
                 t = time.monotonic()
-                assert rpc({"command": "cancel", "id": b})["progress"]["phase"] == "submitting"
-                assert time.monotonic() - t < .5
+                assert (
+                    rpc({"command": "cancel", "id": b})["progress"]["phase"]
+                    == "submitting"
+                )
+                assert time.monotonic() - t < 0.5
                 until(lambda: ended(b, "成功"))
 
                 # Reads keep going while a POST is pending.
@@ -171,16 +225,29 @@ def main():
                 until(lambda: ended(d, "已取消"))
                 assert rpc({"command": "status"})["profile"] == "3113"
 
+                # A slow response past the former 10s deadline must still settle the original POST.
+                proxy.delay, count = 11, posts()
                 assert fire(104, select=False)["phase"] == "succeeded"
+                assert posts() == count + 1
+                proxy.delay = 0
 
                 proxy.post_reply, count = "选课失败:未开放", posts()
                 end = fire(108, attempts=3)
-                assert (end["phase"], end["attempts"], posts()) == ("failed", 3, count + 3)
+                assert (end["phase"], end["attempts"], posts()) == (
+                    "failed",
+                    3,
+                    count + 3,
+                )
 
                 proxy.post_status, count = 500, posts()
-                assert fire(105, attempts=3)["phase"] == "unknown" and posts() == count + 1
+                assert (
+                    fire(105, attempts=3)["phase"] == "unknown" and posts() == count + 1
+                )
 
-                assert all("elecSessionTime" not in e["message"] for e in rpc({"command": "logs"})["events"])
+                assert all(
+                    "elecSessionTime" not in e["message"]
+                    for e in rpc({"command": "logs"})["events"]
+                )
 
                 # A timed fire warms up early and fires on its own timer.
                 proxy.post_status, proxy.post_reply, count = 200, "选课成功", posts()
@@ -188,13 +255,19 @@ def main():
                 at_ms = int(time.time() * 1000) + 1500
                 assert fire(107, at_ms=at_ms)["phase"] == "succeeded"
                 late_ms = proxy.post_times[-1] * 1000 - at_ms
-                assert posts() == count + 1 and proxy.prewarms == warmed + 1 and 0 <= late_ms < 200, late_ms
+                assert (
+                    posts() == count + 1
+                    and proxy.prewarms == warmed + 1
+                    and 0 <= late_ms < 200
+                ), late_ms
                 print(f"timed fire sent {late_ms:.0f}ms after at_ms")
 
                 # A CAS redirect on submit is unknown and also updates login status.
                 proxy.login_lost = True
                 count = posts()
-                assert fire(109, attempts=3)["phase"] == "unknown" and posts() == count + 1
+                assert (
+                    fire(109, attempts=3)["phase"] == "unknown" and posts() == count + 1
+                )
                 assert rpc({"command": "status"})["login_lost_at_ms"] is not None
                 maintain("logout")
                 maintain("use_profile", id="3113")
@@ -202,9 +275,15 @@ def main():
                 # Repeated gateway redirects while polling are reported once per session.
                 e = watch(109)
                 proxy.login_lost = True
-                until(lambda: rpc({"command": "status"})["login_lost_at_ms"] is not None)
+                until(
+                    lambda: rpc({"command": "status"})["login_lost_at_ms"] is not None
+                )
                 time.sleep(2.2)
-                lost = [m["message"] for m in rpc({"command": "logs"})["events"] if m["message"].startswith("登录已失效：")]
+                lost = [
+                    m["message"]
+                    for m in rpc({"command": "logs"})["events"]
+                    if m["message"].startswith("登录已失效：")
+                ]
                 assert len(lost) == 2, lost
                 proxy.login_lost = False
 
@@ -223,7 +302,9 @@ def main():
                 assert mapping["lessons"][0]["no"] == "ABC_001"
                 selected = json.loads((cache / "selected_3112.json").read_text())
                 assert selected["selected"] == {"105": True}
-                print("PASS: schedule, cache, lock, profile guard, shared poller, cancel boundary, reads during POST, profile switch, drop, retries, unknown, timed fire, login loss, logout, cleanup")
+                print(
+                    "PASS: schedule, cache, lock, profile guard, shared poller, cancel boundary, reads during POST, profile switch, drop, retries, unknown, timed fire, login loss, logout, cleanup"
+                )
             finally:
                 if daemon.poll() is None:
                     daemon.kill()
