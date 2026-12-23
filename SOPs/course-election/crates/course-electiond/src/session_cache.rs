@@ -14,7 +14,7 @@ pub(crate) struct SavedCookies {
     pub(crate) cookies: Vec<SavedCookie>,
 }
 
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub(crate) struct SavedCookie {
     #[serde(default)]
     pub(crate) name: String,

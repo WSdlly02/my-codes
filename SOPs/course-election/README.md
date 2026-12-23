@@ -1,8 +1,8 @@
 # 海大选课 · course-election
 
-上海海事大学选课与课表工具。**`course-election` 是 GPUI 桌面客户端**，用于浏览课程、查看周课表和管理任务。`course-electiond` 持有凭据和教务会话，负责同步、定时提交与空位监控。关闭窗口不会停止服务或取消任务。
+上海海事大学选课与课表工具。**`course-election` 是 GPUI 桌面客户端**，用于浏览课程、查看周课表和管理任务。`course-electiond` 持有凭据和教务会话，负责同步、定时提交与空位监控。两者通过 **TCP/IP HTTP 接口**通信，支持**远程 daemon + 本地 GUI**。关闭窗口不会停止服务或取消任务。
 
-4.0 移除了原有 CLI 子命令。脚本和其他 agent 可以用 [curl 调用 daemon 的 HTTP 接口](docs/http-api.md)。升级时请一起更新两个程序并重启服务。Cargo 和 Nix 都不会更新工作目录里以前手工复制的二进制文件。
+4.0 移除了原有 CLI 子命令。脚本和其他 agent 可以用 [curl 调用 daemon 的 HTTP 接口](docs/http-api.md)。高峰期选课策略与 2026-12 路径实测见 [高峰期选课热路径与实战手册](docs/peak-election-guide.md)。升级时请一起更新两个程序并重启服务。Cargo 和 Nix 都不会更新工作目录里以前手工复制的二进制文件。
 
 ## 构建
 
@@ -30,9 +30,9 @@ bin="$PWD/target/release"
 
 ## 启动
 
-1. 选择一个已有的私有数据目录。两个进程都接受 `--data-dir`，默认使用各自的当前目录。已有的 `cache/` 可继续使用。
+1. 在运行 `course-electiond` 的机器上选择一个私密数据目录（`--data-dir`，默认当前目录）。已有的 `cache/` 可继续使用。
 2. 在服务的启动目录准备 `.env` 并执行 `chmod 600 .env`。也可以通过 **daemon 的** `--credentials` 指定其他文件。相对凭据路径以 daemon 的启动目录为准，与数据目录无关。
-3. 在终端启动服务，再在另一个终端打开 GUI。仅浏览本地缓存时可以直接打开 GUI。
+3. 启动服务，再启动本地 GUI。`course-electiond` 默认仅监听 `127.0.0.1:4150`；跨机部署时在受防火墙保护的私密组网（如 Tailscale/WireGuard）上指定 `--listen`，并在本地 GUI 使用 `--server`（或环境变量 `COURSE_ELECTION_SERVER`）连接。仅浏览本地缓存时可以直接打开 GUI。
 
 ```dotenv
 USERNAME=学号
@@ -42,11 +42,11 @@ DEEPSEEK_API_KEY=你的DeepSeek密钥
 ```
 
 ```bash
-# 终端 A，沿用构建步骤中的 bin。此例把当前目录作为数据目录。
-"$bin/course-electiond" --data-dir "$PWD" --credentials "$PWD/.env" --poll 5s
+# 服务端（本机或远程节点）：监听回环或私密组网地址
+"$bin/course-electiond" --listen 127.0.0.1:4150 --data-dir "$PWD" --credentials "$PWD/.env" --poll 5s
 
-# 终端 B，在同一目录设置相同的 bin。Nix 构建也可以直接用 ./result/bin/course-election
-"$bin/course-election" --data-dir "$PWD"
+# 本地桌面端：连接默认本机服务，或通过 --server 指向远程 daemon
+"$bin/course-election" --server http://127.0.0.1:4150 --data-dir "$PWD"
 ```
 
 登录时服务会重新读取凭据。学号和密码来自文件，服务环境中的 `TOTP_BASE32` 和 `DEEPSEEK_API_KEY` 优先于文件中的同名值。当前登录流程将验证码图片交给 DeepSeek 识别。GUI 只发送登录指令。
@@ -55,7 +55,7 @@ DEEPSEEK_API_KEY=你的DeepSeek密钥
 
 填写密码和动态口令前，组件会校验页面和表单提交目标均为 `https://sso.shmtu.edu.cn/cas/login`，并检查 POST 方法、认证步骤及 `execution` 字段。回调完成后，服务会单独访问选课通道验证会话。只有验证成功才保存教务 Cookie。登录时用到的网关和 CAS Cookie 只保留在内存中。
 
-点击窗口右上角可查看数据目录、上次登录和首次发现登录失效的时间、服务使用的轮次及名额读取状态。显示离线时，先核对两个进程的数据目录。客户端会自动重连。从桌面菜单启动时，默认数据目录取决于桌面环境。需要指定目录时请使用上面的终端启动方式。
+点击窗口右上角可查看服务地址、本地目录、上次登录和首次发现登录失效的时间、服务使用的轮次及名额读取状态。显示离线时，核对 `--server` 地址、网络与服务进程。客户端会自动重连。在线时 GUI 直接从服务端按需拉取轮次、课程、名额和已选快照，并在后台镜像到本地 `--data-dir/cache/` 供离线回退浏览。
 
 ## 使用
 
@@ -69,7 +69,7 @@ DEEPSEEK_API_KEY=你的DeepSeek密钥
 
 | 操作 | 行为 |
 | --- | --- |
-| 选课、退课 | 确认后按设定提交。时间留空表示立即提交，`13:00`、`13:00:05` 表示北京时间当天，跨天可用带时区的 RFC 3339 时间。默认尝试一次。 |
+| 选课、退课 | 确认后按设定提交。时间留空表示立即提交，`13:00`、`13:00:05` 表示北京时间当天，跨天可用带时区的 RFC 3339 时间。默认尝试一次。多门课程到点后并发提交。 |
 | 监控空位 | 默认仅观察 30 分钟。取消「仅观察」并确认后，发现空位会自动选课。`0s` 表示不限时。所有监控共用服务的 `--poll` 间隔，默认 5 秒，最短 1 秒。 |
 | 停止等待 | 取消尚未触发的任务和后续重试。已交给执行器的请求仍会完成。不会撤销已选课程。 |
 | 结果未知 | 请求可能已经执行，服务不会自动重发。请先同步已选记录，再决定下一步。 |
@@ -88,7 +88,7 @@ DEEPSEEK_API_KEY=你的DeepSeek密钥
 | --- | --- |
 | Ctrl+1 / 2 / 3 / 4 | 课程目录、我的课表、任务中心、运行日志 |
 | Ctrl+F、↑ / ↓ | 聚焦课程搜索、切换当前教学班 |
-| Ctrl+R | 重读本地缓存和服务状态，不向教务系统发起同步 |
+| Ctrl+R | 重新拉取服务端/本地快照与服务状态，不向教务系统发起同步 |
 | Tab / Shift+Tab | 向后或向前移动焦点 |
 | Esc | 关闭对话框，在目录中清除筛选 |
 | Ctrl+Q | 关闭客户端 |
@@ -99,20 +99,20 @@ Cargo 虚拟工作区统一管理版本、公共依赖、构建配置和锁文�
 
 | 成员 | 职责 |
 | --- | --- |
-| [course-election](crates/course-election/src/) | GPUI Kit 桌面界面、离线目录、表单校验、学期推算和本地 HTTP 客户端 |
+| [course-election](crates/course-election/src/) | GPUI Kit 桌面界面、远端/离线目录、表单校验、学期推算和 TCP HTTP 客户端 |
 | [course-election-core](crates/course-election-core/src/) | 共享协议、课程模型、名额计算、缓存读写和时间工具 |
 | [course-election-login](crates/course-election-login/src/) | 凭据解析、登录跳转、CAS 表单、验证码和多因素认证 |
-| [course-electiond](crates/course-electiond/src/) | 凭据路径、登录触发、教务会话验证与持久化、教务请求和任务执行 |
+| [course-electiond](crates/course-electiond/src/) | TCP 服务、凭据路径、登录触发、教务会话验证与持久化、并发提交和任务执行 |
 
 桌面端用 `gpui-kit` 提供输入框、复选框、图标和滚动条。[style.rs](crates/course-election/src/ui/style.rs) 集中定义主题、按钮和插画。课程目录使用 GPUI 虚拟列表，只渲染可见行。[周课表](crates/course-election/src/ui/timetable.rs) 按星期和节次布局，同一时段可以显示多个教学班。
 
-GUI 通过 Unix socket 连接服务，每 2 秒查询一次本地状态、任务和日志。读取缓存、等待 HTTP 响应和写出 HTML 均在界面线程之外完成。浏览其他轮次的缓存只影响当前窗口。提交任务时，GUI 会带上确认时的轮次 ID。如果其他客户端已切换服务轮次，服务将拒绝登记该任务。
+GUI 通过 TCP/IP 连接服务，每 2 秒发起一次聚合 `poll`（含增量日志），并按时间戳条件拉取课程/名额/已选快照。读取缓存、等待 HTTP 响应和写出 HTML 均在界面线程之外完成。浏览其他轮次的缓存只影响当前窗口。提交任务时，GUI 会带上确认时的轮次 ID。如果其他客户端已切换服务轮次，服务将拒绝登记该任务。
 
-[Runtime](crates/course-electiond/src/runtime/mod.rs) 为每个任务创建独立的 [Intent](crates/course-electiond/src/runtime/intent.rs)。定时任务提前 5 秒尝试预热连接。空位监控只响应开始等待后的新读数。所有维护操作和提交经 [Executor](crates/course-electiond/src/runtime/executor.rs) 串行处理，名额读取可与提交并行。排在切换轮次之后的旧轮次提交会在发送前被拒绝。
+[Runtime](crates/course-electiond/src/runtime/mod.rs) 为每个任务创建独立的 [Intent](crates/course-electiond/src/runtime/intent.rs)。定时任务提前 5 秒并行预热多条静态资源连接（`HEAD /shmtu/static/scripts/history/json2.js`）。空位监控只响应开始等待后的新读数，通过代际号校验避免阻塞维护操作。维护操作与页面重建经 [Executor](crates/course-electiond/src/runtime/executor.rs) 串行处理；已就绪轮次的多个 `batchOperator` 提交在同一会话下并发发出。
 
-[Session](crates/course-electiond/src/http.rs) 在同一页面下跨任务复用 `elecSessionTime`。进入轮次、同步课程或同步已选会重新打开页面。提交遇到明确的多页面冲突时，执行器会令旧页面失效，必要时重新准备。历史网络测量见[选课路径实测](docs/selection-path-study-2026-09-22.md)。
+[Session](crates/course-electiond/src/http.rs) 在同一页面下跨任务复用 `elecSessionTime`（仅在 Cookie 实际变化时落盘）。进入轮次、同步课程或同步已选会重新打开页面。提交遇到明确的多页面冲突时，执行器按代际号令旧页面失效，必要时重新准备。历史与最新网络实测见 [选课路径实测](docs/selection-path-study-2026-09-22.md) 和 [高峰期选课热路径与实战手册](docs/peak-election-guide.md)。
 
-daemon 访问教务系统和 CAS 时，建连最多等待 30 秒，单次请求最多 60 秒，包含建连和读取响应正文。登录跳转、GET 重试各自计时，整个操作可能超过 60 秒。定时任务的预热只请求轮次列表入口，限时 2 秒。连接池空闲超时为 60 秒，HTTP/2 每 10 秒发送 PING，等待应答最多 30 秒。
+daemon 访问教务系统和 CAS 时，启用 `TCP_NODELAY` 与 15 秒 OS TCP Keep-Alive，单主机空闲连接池上限为 8 条（适配直连 HTTP/1.1 并发提交），空闲超时 60 秒；建连最多等待 30 秒，单次请求最多 60 秒（名额轮询单次限时 10 秒，静态预热限时 2 秒）；同时保留 HTTP/2 10 秒 PING / 30 秒应答超时以兼容代理环境。
 
 ## 验证
 

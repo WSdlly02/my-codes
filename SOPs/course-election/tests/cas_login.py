@@ -134,15 +134,15 @@ if __name__ == "__main__":
         for folder in (daemon_dir, data):
             folder.mkdir()
         values = "USERNAME=user\nPASSWORD='pass'\nTOTP_BASE32=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\nDEEPSEEK_API_KEY=test-key\n"
-        socket_path = data / "cache/runtime/daemon.sock"
+        addr = f"127.0.0.1:{fixture.free_port()}"
         login = {"command": "maintenance", "op": "login"}
 
         def status():
-            return fixture.post(socket_path, {"command": "status"})["data"]
+            return fixture.post(addr, {"command": "status"})["data"]
 
         try:
             for explicit in (False, True):
-                args = [fixture.DAEMON, "--data-dir", data]
+                args = [fixture.DAEMON, "--data-dir", data, "--listen", addr]
                 daemon_env = env.copy()
                 credentials = daemon_dir / (".env" if not explicit else "other.env")
                 content = values
@@ -152,14 +152,14 @@ if __name__ == "__main__":
                     content = values.replace("test-key", "unused").replace("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "invalid")
                 daemon = subprocess.Popen(args, cwd=daemon_dir, env=daemon_env)
                 try:
-                    until(socket_path.exists)
-                    assert credentials.name in fixture.post(socket_path, login, 409)
+                    fixture.wait_tcp(addr)
+                    assert credentials.name in fixture.post(addr, login, 409)
                     for username, route in [("user", "gateway"), ("rotated", "relay" if explicit else "direct")]:
                         proxy.mode = route
                         proxy.steps.clear()
                         proxy.username = username
                         credentials.write_text(content.replace("USERNAME=user", "USERNAME=" + username))
-                        assert fixture.post(socket_path, login) == {"type": "logged_in"}
+                        assert fixture.post(addr, login) == {"type": "logged_in"}
                         assert proxy.steps == STEPS
                         saved = json.loads((data / "cache/cookies.json").read_text())
                         assert [c["domain"] for c in saved["cookies"]] == [JWXT]
@@ -167,10 +167,10 @@ if __name__ == "__main__":
                     before = status()["logged_in_at_ms"]
                     assert before is not None
                     credentials.write_text("USERNAME=user\n")
-                    assert "PASSWORD" in fixture.post(socket_path, login, 409)
+                    assert "PASSWORD" in fixture.post(addr, login, 409)
                     assert status()["logged_in_at_ms"] == before
                     credentials.write_text("SECRET VALUE SHOULD NEVER APPEAR\n")
-                    assert "SECRET VALUE" not in fixture.post(socket_path, login, 409)
+                    assert "SECRET VALUE" not in fixture.post(addr, login, 409)
                     assert status()["logged_in_at_ms"] == before
 
                     if explicit:
@@ -184,7 +184,7 @@ if __name__ == "__main__":
                         ]:
                             proxy.mode = mode
                             proxy.steps.clear()
-                            assert expected in fixture.post(socket_path, login, 409)
+                            assert expected in fixture.post(addr, login, 409)
                             assert proxy.steps == steps
                             assert status()["logged_in_at_ms"] is None
                             assert not (data / "cache/cookies.json").exists()

@@ -1,51 +1,150 @@
-//! Asynchronous boundaries between GPUI, the local cache, and the daemon.
-use super::{Catalog, Desk, Rounds, Snapshot, dialogs::Dialog};
+//! Asynchronous boundaries between GPUI, the local cache, and the remote/local daemon.
+use super::{Catalog, Desk, Rounds, dialogs::Dialog};
 use crate::{client, plan::Action};
 use course_election_core::{
     cache,
-    protocol::{Command, Maintenance, Phase, Response, Spec, Trigger},
+    model::ChannelCache,
+    protocol::{
+        CatalogSnapshot, Command, Maintenance, Phase, PollSnapshot, Response, Spec, Trigger,
+    },
+    time::now_fixed,
 };
 use gpui_kit::{Context, prelude::*};
 use std::{path::PathBuf, time::Duration};
+
+const MAX_LOGS: usize = 512;
 
 impl Desk {
     pub(super) fn load_cache(&mut self, profile: Option<String>, cx: &mut Context<Self>) {
         self.browser.generation += 1;
         self.browser.loading = true;
         let generation = self.browser.generation;
-        let load = cx.background_spawn(async move {
-            let rounds = Rounds::read();
-            let data = profile
-                .filter(|s| !s.is_empty())
-                .or_else(|| rounds.cached.first().cloned())
-                .or_else(|| rounds.channels.first().map(|c| c.profile_id.clone()))
-                .map(Catalog::read)
-                .unwrap_or_default();
-            (rounds, data)
-        });
+
+        if self.service.online() {
+            let client = self.client.clone();
+            let active_profile = self.service.profile().map(str::to_owned);
+            let current_profile = self.browser.catalog.profile.clone();
+            let current_mapping = self.browser.catalog.updated;
+            let current_counts = self.browser.catalog.counts_at_ms();
+            let current_selected = self.browser.catalog.selected_at_ms();
+            let this = cx.weak_entity();
+            self.window
+                .spawn(async move |cx| {
+                    let remote = async {
+                        let rounds_snap = client.rounds().await?;
+                        let rounds = Rounds::from_snapshot(rounds_snap.clone());
+                        let target = profile
+                            .clone()
+                            .filter(|s| !s.is_empty())
+                            .or(active_profile)
+                            .or_else(|| rounds.cached.first().cloned())
+                            .or_else(|| rounds.channels.first().map(|c| c.profile_id.clone()));
+                        let catalog = match target {
+                            Some(id) => {
+                                let same = id == current_profile;
+                                let snap = client
+                                    .catalog(
+                                        id,
+                                        same.then_some(current_mapping).flatten(),
+                                        same.then_some(current_counts).flatten(),
+                                        same.then_some(current_selected).flatten(),
+                                    )
+                                    .await?;
+                                Some(snap)
+                            }
+                            None => None,
+                        };
+                        Ok::<_, anyhow::Error>((rounds, rounds_snap.channels, catalog))
+                    }
+                    .await;
+
+                    match remote {
+                        Ok((rounds, channels, catalog_snap)) => {
+                            let mirror_snap = catalog_snap.clone();
+                            cx.background_spawn(async move {
+                                mirror_local_cache(channels, mirror_snap);
+                            })
+                            .detach();
+                            let _ = this.update_in(cx, |this, window, cx| {
+                                if generation != this.browser.generation {
+                                    return;
+                                }
+                                this.browser.loading = false;
+                                let current = this.browser.current_id();
+                                this.browser.rounds = rounds;
+                                let changed = match catalog_snap {
+                                    Some(snap) => {
+                                        let changed = this.browser.catalog.profile != snap.profile;
+                                        this.browser.catalog.apply_remote(snap);
+                                        changed
+                                    }
+                                    None => {
+                                        let changed = !this.browser.catalog.profile.is_empty();
+                                        this.browser.catalog = Catalog::default();
+                                        changed
+                                    }
+                                };
+                                if changed {
+                                    this.week = None;
+                                    this.reset_filters(window, cx);
+                                } else {
+                                    this.browser.filter(current);
+                                }
+                                cx.notify();
+                            });
+                            return;
+                        }
+                        Err(_) => {
+                            // Fall back to local offline cache if remote fetch fails transiently.
+                        }
+                    }
+
+                    let local = cx
+                        .background_spawn(async move { load_local(profile) })
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.apply_local_cache(generation, local, window, cx);
+                    });
+                })
+                .detach();
+            cx.notify();
+            return;
+        }
+
+        let load = cx.background_spawn(async move { load_local(profile) });
         let this = cx.weak_entity();
         self.window
             .spawn(async move |cx| {
-                let (rounds, data) = load.await;
+                let local = load.await;
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if generation != this.browser.generation {
-                        return;
-                    }
-                    this.browser.loading = false;
-                    let changed = this.browser.catalog.profile != data.profile;
-                    let current = this.browser.current_id();
-                    this.browser.rounds = rounds;
-                    this.browser.catalog = data;
-                    if changed {
-                        this.week = None;
-                        this.reset_filters(window, cx);
-                    } else {
-                        this.browser.filter(current);
-                    }
-                    cx.notify();
+                    this.apply_local_cache(generation, local, window, cx);
                 });
             })
             .detach();
+        cx.notify();
+    }
+
+    fn apply_local_cache(
+        &mut self,
+        generation: u64,
+        (rounds, data): (Rounds, Catalog),
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.browser.generation {
+            return;
+        }
+        self.browser.loading = false;
+        let changed = self.browser.catalog.profile != data.profile;
+        let current = self.browser.current_id();
+        self.browser.rounds = rounds;
+        self.browser.catalog = data;
+        if changed {
+            self.week = None;
+            self.reset_filters(window, cx);
+        } else {
+            self.browser.filter(current);
+        }
         cx.notify();
     }
 
@@ -54,10 +153,57 @@ impl Desk {
         self.poll(cx);
     }
 
-    // A watch publishes a new counts file without changing the course mapping.
+    // A watch publishes a new counts snapshot without changing the course mapping.
     fn load_counts(&mut self, cx: &mut Context<Self>) {
         let profile = self.browser.catalog.profile.clone();
+        if profile.is_empty() {
+            return;
+        }
         let generation = self.browser.generation;
+        if self.service.online() {
+            let client = self.client.clone();
+            let since_mapping = self.browser.catalog.updated;
+            let since_counts = self.browser.catalog.counts_at_ms();
+            let since_selected = self.browser.catalog.selected_at_ms();
+            cx.spawn(async move |this, cx| {
+                let Ok(snap) = client
+                    .catalog(profile, since_mapping, since_counts, since_selected)
+                    .await
+                else {
+                    return;
+                };
+                let Some(counts) = snap.counts else { return };
+                let mirror = counts.clone();
+                cx.background_spawn(async move {
+                    let _ = cache::save_count_snapshot(&mirror.profile_id, &mirror);
+                })
+                .detach();
+                let _ = this.update(cx, |this, cx| {
+                    let browser = &mut this.browser;
+                    if generation != browser.generation
+                        || counts.profile_id != browser.catalog.profile
+                    {
+                        return;
+                    }
+                    if browser
+                        .catalog
+                        .counts
+                        .as_ref()
+                        .is_some_and(|old| old.fetched_at >= counts.fetched_at)
+                    {
+                        return;
+                    }
+                    browser.catalog.counts = Some(counts);
+                    if browser.filter == super::Filter::Available {
+                        browser.filter(browser.current_id());
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         let load = cx.background_spawn(async move { cache::load_count_snapshot(&profile) });
         cx.spawn(async move |this, cx| {
             let Ok(counts) = load.await else { return };
@@ -120,8 +266,9 @@ impl Desk {
         }
         self.service.polling = true;
         let client = self.client.clone();
+        let since_log = self.service.latest_log;
         cx.spawn(async move |this, cx| {
-            let result = client.snapshot().await;
+            let result = client.poll(since_log).await;
             let _ = this.update(cx, |this, cx| {
                 this.service.polling = false;
                 if std::mem::take(&mut this.service.poll_again) {
@@ -130,9 +277,16 @@ impl Desk {
                 }
                 match result {
                     Ok(snapshot) => {
+                        // Daemon restarted: log sequence rewound. Re-fetch full log ring once.
+                        if snapshot.latest_log < this.service.latest_log {
+                            this.service.logs.clear();
+                            this.service.latest_log = 0;
+                            this.poll(cx);
+                            return;
+                        }
                         if this.service.status.as_ref() == Some(&snapshot.status)
                             && this.service.jobs == snapshot.jobs
-                            && this.service.logs == snapshot.logs
+                            && snapshot.logs.is_empty()
                         {
                             // Keep the relative login time current only while it is visible.
                             if matches!(this.dialog, Some(Dialog::Service)) {
@@ -150,6 +304,8 @@ impl Desk {
                         this.service.disconnected = Some(reason);
                         this.service.status = None;
                         this.service.jobs.clear();
+                        this.service.logs.clear();
+                        this.service.latest_log = 0;
                     }
                 }
                 cx.notify();
@@ -158,25 +314,41 @@ impl Desk {
         .detach();
     }
 
-    fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
-        let Snapshot { status, jobs, logs } = snapshot;
-        let initial = self.browser.catalog.profile.is_empty()
-            || (self.service.status.is_none() && self.service.disconnected.is_none());
+    fn apply_snapshot(&mut self, snapshot: PollSnapshot, cx: &mut Context<Self>) {
+        let PollSnapshot {
+            status,
+            jobs,
+            logs,
+            latest_log,
+        } = snapshot;
+        let just_connected = self.service.status.is_none();
         let last_read = self.service.status.as_ref().and_then(|s| s.counts_at_ms);
-        if let Some(profile) = &status.profile {
-            if initial && self.browser.catalog.profile != *profile {
-                self.load_cache(Some(profile.clone()), cx);
-            } else if *profile == self.browser.catalog.profile
-                && status.counts_at_ms != last_read
-                && status.read_error.is_none()
-            {
-                self.load_counts(cx);
+
+        self.service.disconnected = None;
+        self.service.status = Some(status.clone());
+        self.service.jobs = jobs;
+        if !logs.is_empty() {
+            self.service.logs.extend(logs);
+            if self.service.logs.len() > MAX_LOGS {
+                let drop = self.service.logs.len() - MAX_LOGS;
+                self.service.logs.drain(..drop);
             }
         }
-        self.service.disconnected = None;
-        self.service.status = Some(status);
-        self.service.jobs = jobs;
-        self.service.logs = logs;
+        self.service.latest_log = latest_log;
+
+        if just_connected {
+            let target = status.profile.clone().or_else(|| {
+                (!self.browser.catalog.profile.is_empty())
+                    .then(|| self.browser.catalog.profile.clone())
+            });
+            self.load_cache(target, cx);
+        } else if let Some(profile) = &status.profile
+            && *profile == self.browser.catalog.profile
+            && status.counts_at_ms != last_read
+            && status.read_error.is_none()
+        {
+            self.load_counts(cx);
+        }
     }
 
     pub(super) fn maintain(&mut self, operation: Maintenance, cx: &mut Context<Self>) {
@@ -353,5 +525,39 @@ impl Desk {
             });
         })
         .detach();
+    }
+}
+
+fn load_local(profile: Option<String>) -> (Rounds, Catalog) {
+    let rounds = Rounds::read();
+    let data = profile
+        .filter(|s| !s.is_empty())
+        .or_else(|| rounds.cached.first().cloned())
+        .or_else(|| rounds.channels.first().map(|c| c.profile_id.clone()))
+        .map(Catalog::read)
+        .unwrap_or_default();
+    (rounds, data)
+}
+
+fn mirror_local_cache(
+    channels: Vec<course_election_core::model::ChannelEntry>,
+    catalog: Option<CatalogSnapshot>,
+) {
+    if !channels.is_empty() {
+        let _ = cache::save_channel_cache(&ChannelCache {
+            fetched_at: now_fixed(),
+            source_url: String::new(),
+            channels,
+        });
+    }
+    let Some(snap) = catalog else { return };
+    if let Some(mapping) = snap.mapping {
+        let _ = cache::save_mapping_cache(&snap.profile, &mapping);
+    }
+    if let Some(counts) = snap.counts {
+        let _ = cache::save_count_snapshot(&snap.profile, &counts);
+    }
+    if let Some(selected) = snap.selected {
+        let _ = cache::save_selected_snapshot(&selected);
     }
 }

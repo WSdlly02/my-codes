@@ -4,34 +4,66 @@ use chrono_tz::Asia::Shanghai;
 use course_election_core::time::now_fixed;
 use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::LazyLock;
 
-use crate::support::{BASE_URL, normalize_index_key, split_teachers};
+use crate::support::{BASE_URL, normalize_index_key};
 use course_election_core::model::{
-    ChannelEntry, Lesson, LessonCount, LessonCountSnapshot, LessonMappingCache, LessonRef,
+    ChannelEntry, Lesson, LessonCount, LessonCountSnapshot, LessonMappingCache,
 };
 
-pub(crate) fn parse_channels(html: &str) -> Result<Vec<ChannelEntry>> {
-    let row_re = Regex::new(r"(?s)<tr>(.*?)</tr>").unwrap();
-    let cell_re = Regex::new(r"(?s)<td[^>]*>(.*?)</td>").unwrap();
-    let profile_re = Regex::new(r"electionProfile\.id=(\d+)").unwrap();
-    let begin_re = Regex::new(r"new Date\((\d+),(\d+)-1,(\d+),(\d+),(\d+),(\d+)\)").unwrap();
+static ROW_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<tr>(.*?)</tr>").unwrap());
+static CELL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<td[^>]*>(.*?)</td>").unwrap());
+static PROFILE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"electionProfile\.id=(\d+)").unwrap());
+static BEGIN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"new Date\((\d+),(\d+)-1,(\d+),(\d+),(\d+),(\d+)\)").unwrap());
+static STD_ID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r##"(?s)if\(jQuery\("#courseTableType"\)\.val\(\)=="std"\)\s*\{\s*bg\.form\.addInput\(form,"ids","(\d+)"\);"##,
+    )
+    .unwrap()
+});
+static ELECTED_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"electedIds\["l(\d+)"\]\s*=\s*true"#).unwrap());
+static RESPONSE_DIV_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)margin:auto;">\s*(.*?)\s*</br>"#).unwrap());
+static INPUT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<input\b[^>]*>").unwrap());
+static ATTR_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?is)\s(name|value)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap());
+static TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
+static COMMENT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").unwrap());
+static LESSON_PREFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*var\s+lessonJSONs\s*=").unwrap());
+static COUNT_PREFIX_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*window\.lessonId2Counts\s*=").unwrap());
+static BARE_KEY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"([\{\[,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)"#).unwrap());
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SelectionOutcome {
+    Succeeded(String),
+    SessionExpired(String),
+    Rejected(String),
+    Unknown(String),
+}
+
+pub(crate) fn parse_channels(html: &str) -> Result<Vec<ChannelEntry>> {
     let discovered_at = now_fixed();
     let mut channels = Vec::new();
-    for row_caps in row_re.captures_iter(html) {
+    for row_caps in ROW_RE.captures_iter(html) {
         let row = row_caps.get(1).map(|m| m.as_str()).unwrap_or_default();
-        let cells: Vec<_> = cell_re
+        let cells: Vec<_> = CELL_RE
             .captures_iter(row)
             .filter_map(|caps| caps.get(1).map(|m| m.as_str().to_string()))
             .collect();
         if cells.len() < 5 {
             continue;
         }
-        let Some(profile_caps) = profile_re.captures(row) else {
+        let Some(profile_caps) = PROFILE_RE.captures(row) else {
             continue;
         };
         let profile_id = profile_caps.get(1).unwrap().as_str().to_string();
-        let begin_at = begin_re.captures(&cells[4]).and_then(|caps| {
+        let begin_at = BEGIN_RE.captures(&cells[4]).and_then(|caps| {
             let year = caps.get(1)?.as_str().parse::<i32>().ok()?;
             let month = caps.get(2)?.as_str().parse::<u32>().ok()?;
             let day = caps.get(3)?.as_str().parse::<u32>().ok()?;
@@ -63,12 +95,12 @@ pub(crate) fn parse_channels(html: &str) -> Result<Vec<ChannelEntry>> {
 }
 
 pub(crate) fn parse_lesson_payload(raw: &str) -> Result<Vec<Lesson>> {
-    let normalized = normalize_js_literal(raw, r"^\s*var\s+lessonJSONs\s*=")?;
+    let normalized = normalize_js_literal(raw, &LESSON_PREFIX_RE)?;
     serde_json::from_str::<Vec<Lesson>>(&normalized).context("解析课程数据失败")
 }
 
 pub(crate) fn parse_count_payload(raw: &str) -> Result<HashMap<String, LessonCount>> {
-    let normalized = normalize_js_literal(raw, r"^\s*window\.lessonId2Counts\s*=")?;
+    let normalized = normalize_js_literal(raw, &COUNT_PREFIX_RE)?;
     serde_json::from_str::<HashMap<String, LessonCount>>(&normalized).context("解析容量数据失败")
 }
 
@@ -76,42 +108,11 @@ pub(crate) fn build_lesson_mapping_cache(
     profile_id: &str,
     lessons: Vec<Lesson>,
 ) -> LessonMappingCache {
-    let mut by_lesson_id = HashMap::new();
-    let mut by_name = HashMap::<String, Vec<String>>::new();
-    let mut by_code = HashMap::<String, Vec<String>>::new();
-    let mut by_teacher = HashMap::<String, Vec<String>>::new();
-
-    for lesson in &lessons {
-        let id = lesson.id.to_string();
-        by_lesson_id.insert(
-            id.clone(),
-            LessonRef {
-                id: lesson.id,
-                no: lesson.no.clone(),
-                code: lesson.code.clone(),
-                name: lesson.name.clone(),
-            },
-        );
-        append_unique(&mut by_name, normalize_index_key(&lesson.name), &id);
-        append_unique(&mut by_code, normalize_index_key(&lesson.code), &id);
-        for teacher in split_teachers(&lesson.teachers) {
-            append_unique(&mut by_teacher, normalize_index_key(&teacher), &id);
-        }
-    }
-
-    sort_index_values(&mut by_name);
-    sort_index_values(&mut by_code);
-    sort_index_values(&mut by_teacher);
-
     LessonMappingCache {
         profile_id: profile_id.to_string(),
         fetched_at: now_fixed(),
         source_url: format!("{BASE_URL}/stdElectCourse!data.action?profileId={profile_id}"),
         lessons,
-        by_lesson_id,
-        by_name,
-        by_code,
-        by_teacher,
     }
 }
 
@@ -130,11 +131,7 @@ pub(crate) fn build_lesson_count_snapshot(
 }
 
 pub(crate) fn parse_unique_std_id(html: &str) -> Result<String> {
-    let re = Regex::new(
-        r##"(?s)if\(jQuery\("#courseTableType"\)\.val\(\)=="std"\)\s*\{\s*bg\.form\.addInput\(form,"ids","(\d+)"\);"##,
-    )
-    .unwrap();
-    let ids: BTreeSet<_> = re
+    let ids: BTreeSet<_> = STD_ID_RE
         .captures_iter(html)
         .filter_map(|captures| captures.get(1).map(|value| value.as_str().to_string()))
         .collect();
@@ -145,8 +142,7 @@ pub(crate) fn parse_unique_std_id(html: &str) -> Result<String> {
 }
 
 pub(crate) fn parse_elected_ids(html: &str) -> HashMap<String, bool> {
-    Regex::new(r#"electedIds\["l(\d+)"\]\s*=\s*true"#)
-        .unwrap()
+    ELECTED_RE
         .captures_iter(html)
         .filter_map(|captures| {
             captures
@@ -161,12 +157,20 @@ pub(crate) fn resolve_lesson_id_by_name(
     course_name: &str,
 ) -> Result<String> {
     let key = normalize_index_key(course_name);
-    match mapping.by_name.get(&key) {
-        None => bail!("课程映射缓存中找不到课程名: {course_name}"),
-        Some(ids) if ids.len() == 1 => Ok(ids[0].clone()),
-        Some(ids) => bail!(
+    let mut ids: Vec<String> = mapping
+        .lessons
+        .iter()
+        .filter(|lesson| normalize_index_key(&lesson.name) == key)
+        .map(|lesson| lesson.id.to_string())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    match ids.as_slice() {
+        [] => bail!("课程映射缓存中找不到课程名: {course_name}"),
+        [id] => Ok(id.clone()),
+        many => bail!(
             "课程名 {course_name} 对应多个 lessonID，请使用数字 ID，候选: {}",
-            ids.join(",")
+            many.join(",")
         ),
     }
 }
@@ -176,8 +180,7 @@ pub(crate) fn summarize_selection_response(body: &str) -> String {
     if trimmed.is_empty() {
         return "空响应".to_string();
     }
-    let re = Regex::new(r#"(?s)margin:auto;">\s*(.*?)\s*</br>"#).unwrap();
-    if let Some(caps) = re.captures(trimmed)
+    if let Some(caps) = RESPONSE_DIV_RE.captures(trimmed)
         && let Some(matched) = caps.get(1)
     {
         let msg = clean_html(matched.as_str());
@@ -188,28 +191,26 @@ pub(crate) fn summarize_selection_response(body: &str) -> String {
     clean_html(trimmed)
 }
 
-pub(crate) fn selection_succeeded(body: &str) -> bool {
-    summarize_selection_response(body).contains("成功")
-}
-
-pub(crate) fn selection_session_expired(body: &str) -> bool {
-    summarize_selection_response(body).contains("同时打开多个选课页面，请至最新页面进行操作")
-}
-
-/// Whether the server told us what happened. Anything else leaves the write's effect unknown.
-pub(crate) fn selection_response_recognized(body: &str) -> bool {
+/// Classify a batchOperator response in one pass so hot-path submissions never re-parse HTML.
+pub(crate) fn classify_selection_response(body: &str) -> SelectionOutcome {
     let message = summarize_selection_response(body);
-    message.contains("成功") || message.contains("失败") || selection_session_expired(body)
+    if message.contains("成功") {
+        SelectionOutcome::Succeeded(message)
+    } else if message.contains("同时打开多个选课页面，请至最新页面进行操作") {
+        SelectionOutcome::SessionExpired(message)
+    } else if message.contains("失败") {
+        SelectionOutcome::Rejected(message)
+    } else {
+        SelectionOutcome::Unknown(message)
+    }
 }
 
 pub(crate) fn parse_elec_session_time(html: &str) -> Result<String> {
-    let input_re = Regex::new(r"(?is)<input\b[^>]*>").unwrap();
-    let attr_re = Regex::new(r#"(?is)\s(name|value)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap();
     let mut token = None;
-    for input in input_re.find_iter(html) {
+    for input in INPUT_RE.find_iter(html) {
         let mut name = None;
         let mut value = None;
-        for attr in attr_re.captures_iter(input.as_str()) {
+        for attr in ATTR_RE.captures_iter(input.as_str()) {
             let text = attr.get(2).or_else(|| attr.get(3)).unwrap().as_str();
             if attr[1].eq_ignore_ascii_case("name") {
                 name = Some(text);
@@ -232,14 +233,13 @@ pub(crate) fn parse_elec_session_time(html: &str) -> Result<String> {
 }
 
 pub(crate) fn clean_html(input: &str) -> String {
-    let tag_re = Regex::new(r"<[^>]+>").unwrap();
     let mut text = input.replace("<br/>", "\n").replace("<br>", "\n");
     text = text.replace("&nbsp;", " ");
-    text = tag_re.replace_all(&text, " ").to_string();
+    text = TAG_RE.replace_all(&text, " ").to_string();
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn normalize_js_literal(raw: &str, prefix_pattern: &str) -> Result<String> {
+fn normalize_js_literal(raw: &str, prefix_re: &Regex) -> Result<String> {
     let trimmed = raw.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
@@ -248,11 +248,7 @@ fn normalize_js_literal(raw: &str, prefix_pattern: &str) -> Result<String> {
         );
     }
 
-    let comment_re = Regex::new(r"(?s)/\*.*?\*/").unwrap();
-    let prefix_re = Regex::new(prefix_pattern).unwrap();
-    let bare_key_re = Regex::new(r#"([\{\[,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)"#).unwrap();
-
-    let mut text = comment_re.replace_all(trimmed, "").to_string();
+    let mut text = COMMENT_RE.replace_all(trimmed, "").to_string();
     text = prefix_re.replace(&text, "").to_string();
     text = text.trim().trim_end_matches(';').trim().to_string();
     if text.is_empty() {
@@ -261,7 +257,7 @@ fn normalize_js_literal(raw: &str, prefix_pattern: &str) -> Result<String> {
 
     let mut quoted = js_single_quote_to_json(&text)?;
     loop {
-        let next = bare_key_re.replace_all(&quoted, r#"$1"$2"$3"#).to_string();
+        let next = BARE_KEY_RE.replace_all(&quoted, r#"$1"$2"$3"#).to_string();
         if next == quoted {
             break;
         }
@@ -337,27 +333,12 @@ fn js_single_quote_to_json(input: &str) -> Result<String> {
     Ok(out)
 }
 
-fn append_unique(index: &mut HashMap<String, Vec<String>>, key: String, lesson_id: &str) {
-    if key.is_empty() {
-        return;
-    }
-    let values = index.entry(key).or_default();
-    if !values.iter().any(|id| id == lesson_id) {
-        values.push(lesson_id.to_string());
-    }
-}
-
-fn sort_index_values(index: &mut HashMap<String, Vec<String>>) {
-    for values in index.values_mut() {
-        values.sort();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        build_lesson_mapping_cache, parse_count_payload, parse_lesson_payload,
-        selection_response_recognized, summarize_selection_response,
+        SelectionOutcome, build_lesson_mapping_cache, classify_selection_response,
+        parse_count_payload, parse_lesson_payload, resolve_lesson_id_by_name,
+        summarize_selection_response,
     };
     use course_election_core::model::Lesson;
 
@@ -390,12 +371,26 @@ mod tests {
     }
 
     #[test]
-    fn only_explicit_latest_page_rejection_invalidates_token() {
-        assert!(super::selection_session_expired(
-            r#"<div style="margin:auto;">选课失败:同时打开多个选课页面，请至最新页面进行操作</br></div>"#
+    fn classifies_selection_outcomes_in_one_pass() {
+        assert!(matches!(
+            classify_selection_response(
+                r#"<div style="margin:auto;">选课失败:同时打开多个选课页面，请至最新页面进行操作</br></div>"#
+            ),
+            SelectionOutcome::SessionExpired(_)
         ));
-        for body in ["选课失败:人数已满", "选课成功", "", "Internal Server Error"] {
-            assert!(!super::selection_session_expired(body));
+        assert!(matches!(
+            classify_selection_response("选课失败:人数已满"),
+            SelectionOutcome::Rejected(_)
+        ));
+        assert!(matches!(
+            classify_selection_response("选课成功"),
+            SelectionOutcome::Succeeded(_)
+        ));
+        for body in ["", "Internal Server Error", "server error"] {
+            assert!(matches!(
+                classify_selection_response(body),
+                SelectionOutcome::Unknown(_)
+            ));
         }
     }
 
@@ -417,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn mapping_cache_builds_indexes() {
+    fn resolves_lesson_id_directly_from_lessons() {
         let cache = build_lesson_mapping_cache(
             "2936",
             vec![Lesson {
@@ -429,23 +424,17 @@ mod tests {
             }],
         );
         assert_eq!(cache.profile_id, "2936");
-        assert_eq!(cache.by_name["刑法学"], vec!["244433"]);
-        assert_eq!(cache.by_code["fx110010"], vec!["244433"]);
-        assert_eq!(cache.by_teacher["张宜培"], vec!["244433"]);
+        assert_eq!(
+            resolve_lesson_id_by_name(&cache, " 刑法学 ").unwrap(),
+            "244433"
+        );
+        assert!(resolve_lesson_id_by_name(&cache, "不存在").is_err());
     }
 
     #[test]
     fn summarize_selection_response_extracts_message() {
         let body = r#"<html><body><div style="margin:auto;"> 选课成功 </br></div></body></html>"#;
         assert_eq!(summarize_selection_response(body), "选课成功");
-    }
-
-    #[test]
-    fn only_explicit_selection_results_are_recognized() {
-        assert!(selection_response_recognized("选课成功"));
-        assert!(selection_response_recognized("选课失败:名额已满"));
-        assert!(!selection_response_recognized("server error"));
-        assert!(!selection_response_recognized(""));
     }
 
     #[test]

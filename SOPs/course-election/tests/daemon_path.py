@@ -4,6 +4,7 @@
 Run after cargo build -p course-electiond: python3 tests/daemon_path.py
 """
 
+import concurrent.futures
 import http.server
 import json
 from pathlib import Path
@@ -19,13 +20,16 @@ class Reply(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_HEAD(self):
+        self.reply(head_only=True)
+
     def do_GET(self):
         self.reply()
 
     def do_POST(self):
         self.reply()
 
-    def reply(self):
+    def reply(self, head_only=False):
         server = self.server
         url = urllib.parse.urlsplit(self.path)
         query = urllib.parse.parse_qs(url.query)
@@ -63,7 +67,7 @@ class Reply(http.server.BaseHTTPRequestHandler):
             count = 1 if server.full else 0
             data = (
                 "window.lessonId2Counts={"
-                + ",".join(f"'{i}':{{sc:{count},lc:1,wc:0}}" for i in range(101, 111))
+                + ",".join(f"'{i}':{{sc:{count},lc:1,wc:0}}" for i in range(101, 115))
                 + "};"
             )
         elif "batchOperator" in url.path:
@@ -75,8 +79,10 @@ class Reply(http.server.BaseHTTPRequestHandler):
             time.sleep(server.delay)
             status = server.post_status
             data = server.post_reply if status == 200 else "server error"
-        elif url.path == "/shmtu/stdElectCourse.action":
+        elif url.path == "/shmtu/static/scripts/history/json2.js":
             server.prewarms += 1
+            data = ""
+        elif url.path == "/shmtu/stdElectCourse.action":
             data = ""
         else:
             server.errors.append(url.path)
@@ -86,7 +92,8 @@ class Reply(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
-        self.wfile.write(raw)
+        if not head_only:
+            self.wfile.write(raw)
 
 
 def main():
@@ -97,15 +104,23 @@ def main():
         proxy.post_status, proxy.post_reply = 200, "选课成功"
         proxy.login_lost = False
         cwd = Path(directory)
-        socket_path = cwd / "cache/runtime/daemon.sock"
-        daemon_cmd = [fixture.DAEMON, "--data-dir", directory, "--poll", "1s"]
+        addr = f"127.0.0.1:{fixture.free_port()}"
+        daemon_cmd = [
+            fixture.DAEMON,
+            "--data-dir",
+            directory,
+            "--listen",
+            addr,
+            "--poll",
+            "1s",
+        ]
         with (cwd / "daemon.log").open("w+") as log:
             daemon = subprocess.Popen(daemon_cmd, env=env, stdout=log, stderr=log)
             try:
-                until(socket_path.exists)
+                fixture.wait_tcp(addr)
 
                 def rpc(command):
-                    return fixture.post(socket_path, command).get("data")
+                    return fixture.post(addr, command).get("data")
 
                 def maintain(op, **fields):
                     return rpc({"command": "maintenance", "op": op, **fields})
@@ -150,7 +165,17 @@ def main():
                 def reads():
                     return sum("queryStdCount" in row[1] for row in proxy.log)
 
-                second = subprocess.run(daemon_cmd, capture_output=True, timeout=5)
+                # Second daemon on same data-dir is rejected by daemon.lock.
+                second_cmd = [
+                    fixture.DAEMON,
+                    "--data-dir",
+                    directory,
+                    "--listen",
+                    f"127.0.0.1:{fixture.free_port()}",
+                    "--poll",
+                    "1s",
+                ]
+                second = subprocess.run(second_cmd, capture_output=True, timeout=5)
                 assert (
                     second.returncode != 0
                     and rpc({"command": "status"})["profile"] is None
@@ -165,6 +190,33 @@ def main():
                 maintain("sync_courses")
                 maintain("sync_selected")
 
+                # Aggregated Poll (incremental logs) + Remote Rounds & conditional Catalog snapshots.
+                polled = rpc({"command": "poll", "since_log": 0})
+                assert polled["status"]["profile"] == "3112"
+                assert polled["latest_log"] == len(polled["logs"]) and polled["latest_log"] > 0
+                polled_again = rpc({"command": "poll", "since_log": polled["latest_log"]})
+                assert polled_again["logs"] == []
+
+                rounds = rpc({"command": "rounds"})
+                assert "3112" in rounds["cached"]
+                cat = rpc({"command": "catalog", "profile": "3112"})
+                assert cat["mapping"]["lessons"][0]["no"] == "ABC_001"
+                assert cat["selected"]["selected"] == {"105": True}
+                cat_cached = rpc(
+                    {
+                        "command": "catalog",
+                        "profile": "3112",
+                        "since_mapping_ms": cat["mapping_at_ms"],
+                        "since_counts_ms": cat["counts_at_ms"],
+                        "since_selected_ms": cat["selected_at_ms"],
+                    }
+                )
+                assert (
+                    "mapping" not in cat_cached
+                    and "counts" not in cat_cached
+                    and "selected" not in cat_cached
+                )
+
                 # A dialog opened before another client switched rounds cannot act on the new one.
                 add = {
                     "command": "add",
@@ -177,7 +229,7 @@ def main():
                         "dry_run": True,
                     },
                 }
-                assert "3112" in fixture.post(socket_path, add, 409)
+                assert "3112" in fixture.post(addr, add, 409)
                 assert not rpc({"command": "jobs"}) and not posts()
                 add["profile"] = "3112"
                 observed = rpc(add)
@@ -187,6 +239,18 @@ def main():
                 rpc({"command": "cancel", "id": observed["id"]})
                 until(lambda: not running(observed["id"]))
 
+                # Concurrent fire submissions fly in parallel instead of queuing behind a slow POST.
+                proxy.delay, count = 1.2, posts()
+                t0 = time.monotonic()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    f1 = pool.submit(fire, 111)
+                    f2 = pool.submit(fire, 112)
+                    assert f1.result()["phase"] == "succeeded"
+                    assert f2.result()["phase"] == "succeeded"
+                elapsed = time.monotonic() - t0
+                assert posts() == count + 2 and elapsed < 2.1, f"expected parallel POSTs, took {elapsed:.2f}s"
+                proxy.delay = 0
+
                 # Two watches share one poller and never POST while the course is full.
                 a, b = watch(101), watch(102)
                 until(lambda: reads() >= 2)
@@ -195,14 +259,15 @@ def main():
                 assert (
                     reads() - before <= 4
                 ), "one shared read per poll, not one per watch"
-                assert posts() == 0
+                assert posts() == count + 2
 
                 # Cancel stops waiting; a handed-off POST still completes and is recorded.
                 rpc({"command": "cancel", "id": a})
                 until(lambda: not running(a))
                 assert ended(a, "已取消")
+                base_posts = posts()
                 proxy.full, proxy.delay = False, 1.5
-                until(lambda: posts() == 1)
+                until(lambda: posts() == base_posts + 1)
                 t = time.monotonic()
                 assert (
                     rpc({"command": "cancel", "id": b})["progress"]["phase"]
@@ -213,7 +278,7 @@ def main():
 
                 # Reads keep going while a POST is pending.
                 c = watch(103)
-                until(lambda: posts() == 2)
+                until(lambda: posts() == base_posts + 2)
                 pending = reads()
                 until(lambda: reads() > pending)
                 until(lambda: ended(c, "成功"))
@@ -249,7 +314,7 @@ def main():
                     for e in rpc({"command": "logs"})["events"]
                 )
 
-                # A timed fire warms up early and fires on its own timer.
+                # A timed fire warms up parallel connections early and fires on its own timer.
                 proxy.post_status, proxy.post_reply, count = 200, "选课成功", posts()
                 warmed = proxy.prewarms
                 at_ms = int(time.time() * 1000) + 1500
@@ -257,7 +322,7 @@ def main():
                 late_ms = proxy.post_times[-1] * 1000 - at_ms
                 assert (
                     posts() == count + 1
-                    and proxy.prewarms == warmed + 1
+                    and proxy.prewarms >= warmed + 1
                     and 0 <= late_ms < 200
                 ), late_ms
                 print(f"timed fire sent {late_ms:.0f}ms after at_ms")
@@ -295,15 +360,14 @@ def main():
                 assert not proxy.errors, proxy.errors
                 daemon.terminate()
                 assert daemon.wait(timeout=10) == 0
-                assert not socket_path.exists()
-                # Snapshots remain usable after shutdown. Matching is tested in catalog.rs.
+                # Snapshots remain usable after shutdown.
                 cache = cwd / "cache"
                 mapping = json.loads((cache / "mapping_3112.json").read_text())
                 assert mapping["lessons"][0]["no"] == "ABC_001"
                 selected = json.loads((cache / "selected_3112.json").read_text())
                 assert selected["selected"] == {"105": True}
                 print(
-                    "PASS: schedule, cache, lock, profile guard, shared poller, cancel boundary, reads during POST, profile switch, drop, retries, unknown, timed fire, login loss, logout, cleanup"
+                    "PASS: tcp, poll, remote catalog, concurrent submit, lock, profile guard, shared poller, cancel boundary, reads during POST, profile switch, drop, retries, unknown, timed fire, login loss, logout, cleanup"
                 )
             finally:
                 if daemon.poll() is None:

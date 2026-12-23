@@ -1,8 +1,9 @@
-use crate::model::{ChannelEntry, SelectedSnapshot};
+use crate::model::{ChannelEntry, LessonCountSnapshot, LessonMappingCache, SelectedSnapshot};
 use serde::{Deserialize, Serialize};
 
 pub const RUNTIME_DIR: &str = "cache/runtime";
-pub const SOCKET_FILE: &str = "cache/runtime/daemon.sock";
+pub const DEFAULT_LISTEN: &str = "127.0.0.1:4150";
+pub const DEFAULT_SERVER: &str = "http://127.0.0.1:4150";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Spec {
@@ -75,7 +76,7 @@ pub struct IntentView {
     pub progress: Progress,
 }
 
-/// Login is a signal. Credentials never cross the socket.
+/// Login is a signal. Credentials never cross the network.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum Command {
@@ -89,6 +90,23 @@ pub enum Command {
         id: u64,
     },
     Logs,
+    /// Aggregated poll: status + running jobs + logs with `sequence > since_log`.
+    Poll {
+        #[serde(default)]
+        since_log: u64,
+    },
+    /// Cached election rounds known to the daemon.
+    Rounds,
+    /// Conditional fetch of one profile's cached mapping, counts, and selected snapshots.
+    Catalog {
+        profile: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_mapping_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_counts_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_selected_ms: Option<i64>,
+    },
     /// With `wait`, blocks until the new intent ends.
     Add {
         spec: Spec,
@@ -168,11 +186,42 @@ pub struct LogEvent {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PollSnapshot {
+    pub status: Status,
+    pub jobs: Vec<IntentView>,
+    pub logs: Vec<LogEvent>,
+    pub latest_log: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RoundsSnapshot {
+    pub channels: Vec<ChannelEntry>,
+    pub cached: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CatalogSnapshot {
+    pub profile: String,
+    pub mapping_at_ms: Option<i64>,
+    pub counts_at_ms: Option<i64>,
+    pub selected_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapping: Option<LessonMappingCache>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<LessonCountSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<SelectedSnapshot>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum Response {
     Status(Status),
     Jobs(Vec<IntentView>),
     Job(IntentView),
+    Poll(PollSnapshot),
+    Rounds(RoundsSnapshot),
+    Catalog(CatalogSnapshot),
     LoggedIn,
     LoggedOut,
     Profiles(Vec<ChannelEntry>),

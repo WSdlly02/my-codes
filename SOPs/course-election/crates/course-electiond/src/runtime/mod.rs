@@ -12,19 +12,21 @@ use course_election_core::{
     cache,
     model::LessonCount,
     protocol::{
-        Command, IntentView, LogEvent, Maintenance, Progress, Response, Spec, Status, Trigger,
+        CatalogSnapshot, Command, IntentView, LogEvent, Maintenance, PollSnapshot, Progress,
+        Response, RoundsSnapshot, Spec, Status, Trigger,
     },
     time::{format_age, now_ms},
 };
 use executor::Executor;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
+    net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
-    sync::{RwLock, watch},
+    sync::watch,
     time::{MissedTickBehavior, interval},
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
@@ -35,6 +37,7 @@ const LOG_CAPACITY: usize = 512;
 /// An intent lives only as long as `profile` is its own.
 #[derive(Clone, Default)]
 struct Context {
+    generation: u64,
     profile: Option<String>,
     reader: Option<CountReader>,
 }
@@ -139,9 +142,12 @@ impl Journal {
 }
 
 impl Runtime {
-    pub(crate) fn start(poll: Duration, credentials: PathBuf) -> Result<Arc<Self>> {
+    pub(crate) fn start(
+        poll: Duration,
+        credentials: PathBuf,
+        bound: SocketAddr,
+    ) -> Result<Arc<Self>> {
         let (context_tx, context) = watch::channel(Context::default());
-        let gate = Arc::new(RwLock::new(()));
         let journal = Arc::new(Mutex::new(Journal {
             login: Login {
                 at_ms: session_cache::load_login_time(),
@@ -150,7 +156,7 @@ impl Runtime {
             ..Journal::default()
         }));
         let runtime = Arc::new(Self {
-            exec: executor::spawn(context_tx, gate.clone(), credentials, journal.clone())?,
+            exec: executor::spawn(context_tx, credentials, journal.clone())?,
             context,
             capacity: watch::channel(None).0,
             poll,
@@ -159,8 +165,10 @@ impl Runtime {
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
         });
-        tokio::spawn(runtime.clone().poll_capacity(gate));
-        runtime.log("daemon 已启动；请选择并进入选课轮次");
+        tokio::spawn(runtime.clone().poll_capacity());
+        runtime.log(format!(
+            "daemon 已启动，监听 http://{bound}；请选择并进入选课轮次"
+        ));
         Ok(runtime)
     }
 
@@ -179,12 +187,7 @@ impl Runtime {
     pub(crate) async fn handle(self: &Arc<Self>, command: Command) -> Result<Response> {
         match command {
             Command::Status => Ok(Response::Status(self.status())),
-            Command::Jobs => {
-                let state = self.state.lock().unwrap();
-                Ok(Response::Jobs(
-                    state.intents.values().map(Handle::view).collect(),
-                ))
-            }
+            Command::Jobs => Ok(Response::Jobs(self.jobs())),
             Command::Job { id } => {
                 let state = self.state.lock().unwrap();
                 Ok(Response::Job(state.intents.get(&id).context(GONE)?.view()))
@@ -203,6 +206,54 @@ impl Runtime {
                     events: journal.logs.iter().cloned().collect(),
                     latest: journal.sequence,
                 })
+            }
+            Command::Poll { since_log } => {
+                let status = self.status();
+                let jobs = self.jobs();
+                let (logs, latest_log) = {
+                    let journal = self.journal.lock().unwrap();
+                    let events = journal
+                        .logs
+                        .iter()
+                        .filter(|e| e.sequence > since_log)
+                        .cloned()
+                        .collect();
+                    (events, journal.sequence)
+                };
+                Ok(Response::Poll(PollSnapshot {
+                    status,
+                    jobs,
+                    logs,
+                    latest_log,
+                }))
+            }
+            Command::Rounds => {
+                let snapshot = tokio::task::spawn_blocking(read_rounds_snapshot)
+                    .await
+                    .context("读取轮次缓存任务异常")?;
+                Ok(Response::Rounds(snapshot))
+            }
+            Command::Catalog {
+                profile,
+                since_mapping_ms,
+                since_counts_ms,
+                since_selected_ms,
+            } => {
+                ensure!(
+                    !profile.is_empty() && profile.bytes().all(|b| b.is_ascii_digit()),
+                    "profile 必须是数字 ID"
+                );
+                let snapshot = tokio::task::spawn_blocking(move || {
+                    read_catalog_snapshot(
+                        profile,
+                        since_mapping_ms,
+                        since_counts_ms,
+                        since_selected_ms,
+                    )
+                })
+                .await
+                .context("读取课程缓存任务异常")??;
+                Ok(Response::Catalog(snapshot))
             }
             Command::Add {
                 spec,
@@ -240,6 +291,11 @@ impl Runtime {
                 self.exec.maintain(maintenance).await
             }
         }
+    }
+
+    fn jobs(&self) -> Vec<IntentView> {
+        let state = self.state.lock().unwrap();
+        state.intents.values().map(Handle::view).collect()
     }
 
     fn status(&self) -> Status {
@@ -356,7 +412,8 @@ impl Runtime {
     }
 
     /// Reads capacity for all watches at one shared interval, and only while one runs.
-    async fn poll_capacity(self: Arc<Self>, gate: Arc<RwLock<()>>) {
+    /// Uses context generation checks instead of locking across network I/O.
+    async fn poll_capacity(self: Arc<Self>) {
         let mut tick = interval(self.poll);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -367,8 +424,8 @@ impl Runtime {
             if !self.watching() {
                 continue;
             }
-            let _reading = gate.read().await; // no page change while reading
             let Context {
+                generation,
                 profile: Some(profile),
                 reader: Some(reader),
             } = self.context.borrow().clone()
@@ -376,6 +433,10 @@ impl Runtime {
                 continue;
             };
             let result = reader.fetch().await;
+            // Discard results that raced with a profile switch, logout, or page reload.
+            if self.context.borrow().generation != generation {
+                continue;
+            }
             match &result {
                 Ok(counts) => {
                     let snapshot = parser::build_lesson_count_snapshot(&profile, counts.clone());
@@ -393,6 +454,57 @@ impl Runtime {
             }));
         }
     }
+}
+
+fn read_rounds_snapshot() -> RoundsSnapshot {
+    RoundsSnapshot {
+        channels: cache::load_channel_cache()
+            .map(|c| c.channels)
+            .unwrap_or_default(),
+        cached: cache::cached_profiles(),
+    }
+}
+
+fn optional_cache<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn read_catalog_snapshot(
+    profile: String,
+    since_mapping_ms: Option<i64>,
+    since_counts_ms: Option<i64>,
+    since_selected_ms: Option<i64>,
+) -> Result<CatalogSnapshot> {
+    let mapping =
+        optional_cache(cache::load_mapping_cache(&profile))?.filter(|m| m.profile_id == profile);
+    let counts =
+        optional_cache(cache::load_count_snapshot(&profile))?.filter(|c| c.profile_id == profile);
+    let selected =
+        optional_cache(cache::load_selected_snapshot(&profile))?.filter(|s| s.profile == profile);
+
+    let mapping_at_ms = mapping.as_ref().map(|m| m.fetched_at.timestamp_millis());
+    let counts_at_ms = counts.as_ref().map(|c| c.fetched_at.timestamp_millis());
+    let selected_at_ms = selected.as_ref().map(|s| s.at_ms);
+
+    Ok(CatalogSnapshot {
+        profile,
+        mapping_at_ms,
+        counts_at_ms,
+        selected_at_ms,
+        mapping: mapping.filter(|_| mapping_at_ms != since_mapping_ms),
+        counts: counts.filter(|_| counts_at_ms != since_counts_ms),
+        selected: selected.filter(|_| selected_at_ms != since_selected_ms),
+    })
 }
 
 const GONE: &str = "意图不存在或已结束；结果见 logs";

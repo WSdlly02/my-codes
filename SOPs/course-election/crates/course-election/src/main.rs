@@ -6,6 +6,7 @@ mod ui;
 
 use anyhow::{Context as _, Result};
 use clap::Parser;
+use course_election_core::protocol::DEFAULT_SERVER;
 use gpui_kit::{
     App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
@@ -15,13 +16,21 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// 与 course-electiond 共用的数据目录
+    /// 选课服务地址，如 http://127.0.0.1:4150 或 100.64.0.10:4150（未指定时读 COURSE_ELECTION_SERVER）
+    #[arg(long)]
+    server: Option<String>,
+    /// 本地离线缓存与默认课表导出目录
     #[arg(long, default_value = ".")]
     data_dir: PathBuf,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let raw_server = args
+        .server
+        .or_else(|| std::env::var("COURSE_ELECTION_SERVER").ok())
+        .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
+    let server = client::normalize_server(&raw_server)?;
     std::env::set_current_dir(&args.data_dir)
         .with_context(|| format!("无法打开数据目录 {}", args.data_dir.display()))?;
     #[cfg(target_os = "linux")]
@@ -36,7 +45,7 @@ fn main() -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let client = client::Client::new(runtime.handle().clone())?;
+    let client = client::Client::new(runtime.handle().clone(), server)?;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
@@ -77,11 +86,12 @@ mod tests {
     #[test]
     fn desktop_only_accepts_launch_options() {
         let parse = |args: &[&str]| Args::try_parse_from(["course-election"].iter().chain(args));
-        assert_eq!(parse(&[]).unwrap().data_dir, PathBuf::from("."));
-        assert_eq!(
-            parse(&["--data-dir", "local"]).unwrap().data_dir,
-            PathBuf::from("local")
-        );
+        let default = parse(&[]).unwrap();
+        assert_eq!(default.data_dir, PathBuf::from("."));
+        assert_eq!(default.server, None);
+        let custom = parse(&["--data-dir", "local", "--server", "10.0.0.2:4150"]).unwrap();
+        assert_eq!(custom.data_dir, PathBuf::from("local"));
+        assert_eq!(custom.server.as_deref(), Some("10.0.0.2:4150"));
         for args in [
             &["status"][..],
             &["login"],

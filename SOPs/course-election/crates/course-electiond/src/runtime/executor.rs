@@ -1,12 +1,13 @@
-//! The only Session owner: an actor that runs one request at a time, in arrival order.
+//! The only Session owner: an actor that serializes page/session mutations while letting
+//! verified `batchOperator` POSTs fly concurrently over pooled HTTP/1.1 sockets.
 //!
-//! Page context changes (reloading defaultPage, login, profile switch) happen under the
-//! write side of `gate`; capacity reads hold the read side. So no read overlaps a change,
-//! and the reader published in `context` always matches the server-side page.
+//! No `RwLock` gate: each published `Context` carries a monotonic `generation` so capacity
+//! reads from before a context change are discarded cleanly without ever blocking mutations.
 use super::{Context, Journal, Login};
 use crate::{
     http::{self, Session},
-    parser, session_cache,
+    parser::{self, SelectionOutcome},
+    session_cache,
 };
 use anyhow::{Context as _, Result, anyhow};
 use course_election_core::{
@@ -19,7 +20,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{RwLock, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 pub(super) enum Submitted {
     Succeeded(String),
@@ -46,6 +47,9 @@ pub(super) enum Request {
     Maintain {
         maintenance: Maintenance,
         reply: oneshot::Sender<Result<Response>>,
+    },
+    InvalidatePage {
+        generation: u64,
     },
 }
 
@@ -106,7 +110,6 @@ impl Executor {
 
 pub(super) fn spawn(
     context: watch::Sender<Context>,
-    gate: Arc<RwLock<()>>,
     credentials: PathBuf,
     journal: Arc<Mutex<Journal>>,
 ) -> Result<Executor> {
@@ -120,8 +123,9 @@ pub(super) fn spawn(
         credentials,
         journal,
         profile: None,
+        generation: 0,
         context,
-        gate,
+        self_tx: sender.clone(),
     };
     tokio::spawn(actor.run(requests));
     Ok(Executor(sender))
@@ -132,8 +136,9 @@ struct Actor {
     journal: Arc<Mutex<Journal>>,
     session: Session,
     profile: Option<String>,
+    generation: u64,
     context: watch::Sender<Context>,
-    gate: Arc<RwLock<()>>,
+    self_tx: mpsc::Sender<Request>,
 }
 
 impl Actor {
@@ -145,8 +150,29 @@ impl Actor {
                     prewarm,
                     reply,
                 } => {
-                    let result = self.ensure_page(&profile, prewarm).await;
-                    let _ = reply.send(result);
+                    if self.profile.as_deref() != Some(profile.as_str()) {
+                        let _ = reply.send(Err(anyhow!("profile 已改变")));
+                        continue;
+                    }
+                    if !self.session.election_ready(&profile)
+                        && let Err(e) = self.ensure_page(&profile).await
+                    {
+                        let _ = reply.send(Err(e));
+                        continue;
+                    }
+                    if prewarm {
+                        // Warm parallel TCP+TLS sockets without blocking the actor loop.
+                        let client = self.session.client().clone();
+                        let journal = self.journal.clone();
+                        tokio::spawn(async move {
+                            if let Err(e) = http::prewarm(&client, 2).await {
+                                journal.lock().unwrap().note_error(&e);
+                            }
+                            let _ = reply.send(Ok(()));
+                        });
+                    } else {
+                        let _ = reply.send(Ok(()));
+                    }
                 }
                 Request::Submit {
                     profile,
@@ -154,12 +180,9 @@ impl Actor {
                     select,
                     reply,
                 } => {
-                    let submitted = self.submit(&profile, &lesson, select).await;
-                    let _ = reply.send(submitted);
+                    self.spawn_submit(profile, lesson, select, reply).await;
                 }
                 Request::Maintain { maintenance, reply } => {
-                    let gate = self.gate.clone();
-                    let _changing = gate.write().await;
                     let what = maintenance.to_string();
                     let result = self.maintain(maintenance).await;
                     self.publish();
@@ -173,6 +196,11 @@ impl Actor {
                     }
                     let _ = reply.send(result);
                 }
+                Request::InvalidatePage { generation } => {
+                    if self.session.invalidate_if_generation(generation) {
+                        self.publish();
+                    }
+                }
             }
             if let Err(e) = self.session.persist_cookies() {
                 tracing::warn!("保存 Cookie 失败：{e:#}");
@@ -180,26 +208,23 @@ impl Actor {
         }
     }
 
-    fn publish(&self) {
+    fn publish(&mut self) {
+        self.generation += 1;
         let reader = self
             .profile
             .as_deref()
             .filter(|p| self.session.election_ready(p))
             .map(|p| self.session.count_reader(p));
         self.context.send_replace(Context {
+            generation: self.generation,
             profile: self.profile.clone(),
             reader,
         });
     }
 
-    async fn ensure_page(&mut self, profile: &str, prewarm: bool) -> Result<()> {
+    async fn ensure_page(&mut self, profile: &str) -> Result<()> {
         anyhow::ensure!(self.profile.as_deref() == Some(profile), "profile 已改变");
-        if prewarm && let Err(e) = http::prewarm(&self.session).await {
-            self.journal.lock().unwrap().note_error(&e);
-        }
         if !self.session.election_ready(profile) {
-            let gate = self.gate.clone();
-            let _changing = gate.write().await;
             let result = self.session.prepare_election(profile).await;
             self.publish();
             result.inspect_err(|e| self.journal.lock().unwrap().note_error(e))?;
@@ -207,30 +232,50 @@ impl Actor {
         Ok(())
     }
 
-    async fn submit(&mut self, profile: &str, lesson: &str, select: bool) -> Submitted {
-        if let Err(e) = self.ensure_page(profile, false).await {
-            return Submitted::NotSent(format!("{e:#}"));
+    /// Acquires (or reuses) the current page token synchronously, then spawns the HTTP POST so
+    /// multiple intents scheduled at the same millisecond enter Tomcat's FIFO queue together.
+    async fn spawn_submit(
+        &mut self,
+        profile: String,
+        lesson: String,
+        select: bool,
+        reply: oneshot::Sender<Submitted>,
+    ) {
+        if let Err(e) = self.ensure_page(&profile).await {
+            let _ = reply.send(Submitted::NotSent(format!("{e:#}")));
+            return;
         }
-        let result = self.session.submit_ready(profile, lesson, select).await;
-        if !self.session.election_ready(profile) {
-            self.publish(); // the server invalidated the page
-        }
-        match result {
-            Ok(body) => {
-                let message = parser::summarize_selection_response(&body);
-                if parser::selection_succeeded(&body) {
-                    Submitted::Succeeded(message)
-                } else if parser::selection_response_recognized(&body) {
-                    Submitted::Rejected(message)
-                } else {
-                    Submitted::Unknown(format!("未识别的提交响应：{message}"))
+        let Some(submitter) = self.session.submitter(&profile) else {
+            let _ = reply.send(Submitted::NotSent("选课上下文未就绪".into()));
+            return;
+        };
+        let journal = self.journal.clone();
+        let self_tx = self.self_tx.clone();
+        tokio::spawn(async move {
+            let result = submitter.submit(&profile, &lesson, select).await;
+            let outcome = match result {
+                Ok(body) => match parser::classify_selection_response(&body) {
+                    SelectionOutcome::Succeeded(msg) => Submitted::Succeeded(msg),
+                    SelectionOutcome::SessionExpired(msg) => {
+                        let _ = self_tx
+                            .send(Request::InvalidatePage {
+                                generation: submitter.generation(),
+                            })
+                            .await;
+                        Submitted::Rejected(msg)
+                    }
+                    SelectionOutcome::Rejected(msg) => Submitted::Rejected(msg),
+                    SelectionOutcome::Unknown(msg) => {
+                        Submitted::Unknown(format!("未识别的提交响应：{msg}"))
+                    }
+                },
+                Err(e) => {
+                    journal.lock().unwrap().note_error(&e);
+                    Submitted::Unknown(format!("提交结果未知：{e:#}"))
                 }
-            }
-            Err(e) => {
-                self.journal.lock().unwrap().note_error(&e);
-                Submitted::Unknown(format!("提交结果未知：{e:#}"))
-            }
-        }
+            };
+            let _ = reply.send(outcome);
+        });
     }
 
     fn clear_session(&mut self) -> Result<()> {

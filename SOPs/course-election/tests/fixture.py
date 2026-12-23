@@ -26,20 +26,28 @@ def until(predicate, timeout=12):
         time.sleep(.04)
 
 
-class UnixConnection(http.client.HTTPConnection):
-    def __init__(self, path):
-        super().__init__("daemon", timeout=20)
-        self.path = str(path)
-
-    def connect(self):
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
-        self.sock.connect(self.path)
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
-def post(socket_path, command, expected_status=200):
+def wait_tcp(addr, timeout=12):
+    host, port = addr.rsplit(":", 1)
+    port = int(port)
+    def ready():
+        try:
+            with socket.create_connection((host, port), timeout=0.2):
+                return True
+        except OSError:
+            return False
+    until(ready, timeout=timeout)
+
+
+def post(addr, command, expected_status=200):
     """Return the complete JSON envelope, or the daemon's plain-text error."""
-    connection = UnixConnection(socket_path)
+    host, port = addr.rsplit(":", 1)
+    connection = http.client.HTTPConnection(host, int(port), timeout=20)
     try:
         connection.request("POST", "/v1/command", json.dumps(command),
                            {"Content-Type": "application/json"})
@@ -104,5 +112,5 @@ def start_proxy(directory, handler, hosts=("jwxt.shmtu.edu.cn",)):
     env = os.environ.copy()
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         env[name] = f"http://127.0.0.1:{proxy.server_address[1]}"
-    env.update(NO_PROXY="", no_proxy="", SSL_CERT_FILE=str(cert), SSL_CERT_DIR=directory)
+    env.update(NO_PROXY="127.0.0.1,localhost", no_proxy="127.0.0.1,localhost", SSL_CERT_FILE=str(cert), SSL_CERT_DIR=directory)
     return proxy, env

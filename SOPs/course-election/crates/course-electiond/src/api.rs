@@ -1,4 +1,4 @@
-//! Local HTTP over a Unix socket. Access control is the socket file's permissions.
+//! HTTP RPC over TCP/IP. Access control relies on the surrounding private network and firewall.
 use crate::runtime::Runtime;
 use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use course_election_core::protocol::{Command, Response};

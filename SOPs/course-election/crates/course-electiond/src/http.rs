@@ -2,21 +2,19 @@ use anyhow::{Context, Result, anyhow, bail};
 use chrono::DateTime;
 use course_election_core::time::now_fixed;
 use reqwest::cookie::{CookieStore, Jar};
-use reqwest::header::{
-    ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER,
-};
+use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderValue, LOCATION, ORIGIN, REFERER};
 use reqwest::{Client, Method, Response, StatusCode, Url};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::parser::{
     build_lesson_count_snapshot, build_lesson_mapping_cache, parse_channels, parse_count_payload,
     parse_elec_session_time, parse_elected_ids, parse_lesson_payload, parse_unique_std_id,
-    selection_session_expired,
 };
 use crate::session_cache::{SavedCookie, save_cookies};
-use crate::support::{BASE_URL, RETRY_ATTEMPTS, should_retry_status, urlencoding};
+use crate::support::{BASE_URL, RETRY_ATTEMPTS, should_retry_status};
 use course_election_core::cache::{
     load_count_snapshot, save_channel_cache, save_count_snapshot, save_mapping_cache,
 };
@@ -26,6 +24,8 @@ use course_election_core::model::{
 use course_election_login::{Credentials, is_login_redirect};
 
 const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:154.0) Gecko/20100101 Firefox/154.0";
+/// Static edge asset served with 0-byte HEAD responses so prewarm warms TCP+TLS without hitting Tomcat.
+pub(crate) const PREWARM_PATH: &str = "/static/scripts/history/json2.js";
 
 pub(crate) struct CourseData {
     pub(crate) mapping: LessonMappingCache,
@@ -36,6 +36,7 @@ pub(crate) struct CourseData {
 struct PersistedCookieJar {
     inner: Jar,
     store: Mutex<HashMap<String, SavedCookie>>,
+    dirty: AtomicBool,
 }
 
 impl PersistedCookieJar {
@@ -63,6 +64,7 @@ impl PersistedCookieJar {
         Ok(Self {
             inner,
             store: Mutex::new(store),
+            dirty: AtomicBool::new(false),
         })
     }
 
@@ -75,16 +77,22 @@ impl PersistedCookieJar {
 
     fn apply(&self, update: CookieUpdate) {
         let mut store = self.store.lock().expect("cookie store poisoned");
-        match update {
+        let changed = match update {
             CookieUpdate::Upsert(cookie) => {
-                store.insert(
-                    cookie_key(&cookie.name, &cookie.domain, &cookie.path),
-                    cookie,
-                );
+                let key = cookie_key(&cookie.name, &cookie.domain, &cookie.path);
+                if store.get(&key) == Some(&cookie) {
+                    false
+                } else {
+                    store.insert(key, cookie);
+                    true
+                }
             }
             CookieUpdate::Delete { name, domain, path } => {
-                store.remove(&cookie_key(&name, &domain, &path));
+                store.remove(&cookie_key(&name, &domain, &path)).is_some()
             }
+        };
+        if changed {
+            self.dirty.store(true, Ordering::Release);
         }
     }
 
@@ -139,6 +147,7 @@ pub(crate) struct Session {
     client: Client,
     jar: Arc<PersistedCookieJar>,
     election: Option<ElectionPage>,
+    generation: u64,
 }
 
 impl Session {
@@ -151,6 +160,7 @@ impl Session {
             client,
             jar,
             election: None,
+            generation: 0,
         })
     }
 
@@ -163,6 +173,7 @@ impl Session {
             client,
             jar,
             election: None,
+            generation: 0,
         };
         session
             .verify_login()
@@ -175,12 +186,16 @@ impl Session {
     fn client_builder(jar: Arc<PersistedCookieJar>) -> reqwest::ClientBuilder {
         Client::builder()
             .user_agent(USER_AGENT)
+            .tcp_nodelay(true)
+            // Direct JWXT currently negotiates HTTP/1.1; OS TCP keep-alive keeps pooled sockets alive.
+            .tcp_keepalive(Duration::from_secs(15))
             // CAS and JWXT share this budget per request, including the response body.
             .connect_timeout(Duration::from_secs(30))
             .timeout(Duration::from_secs(60))
             .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(2)
-            // Probe busy connections too, but tolerate a delayed PING acknowledgement.
+            // HTTP/1.1 cannot multiplex: keep enough warm sockets for concurrent peak submissions.
+            .pool_max_idle_per_host(8)
+            // Keep HTTP/2 PING enabled for HTTP/2 proxies or if the server re-enables h2.
             .http2_keep_alive_interval(Duration::from_secs(10))
             .http2_keep_alive_timeout(Duration::from_secs(30))
             .http2_keep_alive_while_idle(true)
@@ -200,12 +215,20 @@ impl Session {
         self.jar.jwxt_cookies()
     }
 
+    /// Persist cookies only when JWXT actually changed them, avoiding fsync on hot-path submits.
     pub(crate) fn persist_cookies(&self) -> Result<()> {
+        if !self.jar.dirty.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
         let cookies = self.cookies();
         if cookies.is_empty() {
             return Ok(());
         }
-        save_cookies(cookies)
+        if let Err(err) = save_cookies(cookies) {
+            self.jar.dirty.store(true, Ordering::Release);
+            return Err(err);
+        }
+        Ok(())
     }
 
     // Probe a protected page directly, without following another authentication cycle.
@@ -336,48 +359,123 @@ pub(crate) async fn refresh_course_data(
     })
 }
 
-pub(crate) async fn prewarm(session: &Session) -> Result<()> {
-    // defaultPage changes the server-side election token, even if we cancel locally.
-    // This optional probe runs on the executor only five seconds before a timed submission.
-    let response = session
-        .client()
-        .get(format!("{BASE_URL}/stdElectCourse.action"))
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await?;
-    reject_redirect(&response, "连接预热")?;
-    response
-        .error_for_status()?
-        .bytes()
-        .await
-        .context("排空预热响应失败")?;
-    Ok(())
+/// Warm `connections` parallel TCP+TLS sockets via lightweight static HEAD requests.
+/// Does not touch defaultPage (no token rotation) or Struts2/Tomcat business actions.
+pub(crate) async fn prewarm(client: &Client, connections: usize) -> Result<()> {
+    let url = format!("{BASE_URL}{PREWARM_PATH}");
+    let count = connections.clamp(1, 4);
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..count {
+        let client = client.clone();
+        let url = url.clone();
+        set.spawn(async move {
+            let response = client
+                .head(&url)
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await?;
+            reject_redirect(&response, "连接预热")?;
+            response
+                .error_for_status()?
+                .bytes()
+                .await
+                .context("排空预热响应失败")?;
+            Ok::<(), anyhow::Error>(())
+        });
+    }
+    let mut first_err = None;
+    let mut any_ok = false;
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(())) => any_ok = true,
+            Ok(Err(e)) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e.into());
+                }
+            }
+        }
+    }
+    if any_ok {
+        Ok(())
+    } else {
+        Err(first_err.unwrap_or_else(|| anyhow!("预热失败")))
+    }
 }
 
 /// 一个"已打开的选课页面"，对应浏览器里的 `defaultPage` 标签页。
 ///
-/// 它同时提供两样东西：**选课上下文**（所有 `batchOperator` 写操作的前置，缺少它会 500/NPE）
-/// 和 `elecSessionTime`（`select` 提交时服务端校验的 token；token 本身就是页面渲染的时刻）。
-///
-/// 唯一权威的复用/失效规则：
-/// - 轮次（profile）不同 ⇒ 不是同一个页面，不复用；
-/// - 我们自己重新渲染了 `defaultPage`（sync_courses / sync_selected / use_profile）⇒ 页面翻新，旧 token 作废；
-/// - 服务端明确回"同时打开多个选课页面" ⇒ 作废，下次自动重开。
+/// 2026-12 实测确认：`elecSessionTime` 在服务端 `HttpSession` 中为全局单槽位存储；
+/// 同会话的多个 `batchOperator` POST 可并行执行且互不冲突。
 struct ElectionPage {
     profile_id: String,
     token: String,
     opened_at: Instant,
+    generation: u64,
+}
+
+/// Immutable, cloneable submission capability bound to one `elecSessionTime` generation.
+/// Allows multiple intents to send concurrent HTTP POSTs without blocking the Executor actor.
+#[derive(Clone)]
+pub(crate) struct Submitter {
+    client: Client,
+    token: String,
+    generation: u64,
+}
+
+impl Submitter {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) async fn submit(&self, profile: &str, lesson: &str, select: bool) -> Result<String> {
+        let token = if select {
+            self.token.as_str()
+        } else {
+            "undefined"
+        };
+        batch_operate(&self.client, profile, lesson, token, select).await
+    }
 }
 
 impl Session {
     pub(crate) fn invalidate_election(&mut self) {
         self.election = None;
+        self.generation += 1;
+    }
+
+    pub(crate) fn invalidate_if_generation(&mut self, generation: u64) -> bool {
+        if self
+            .election
+            .as_ref()
+            .is_some_and(|page| page.generation == generation)
+        {
+            self.invalidate_election();
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn election_ready(&self, profile: &str) -> bool {
         self.election
             .as_ref()
             .is_some_and(|page| page.profile_id == profile)
+    }
+
+    pub(crate) fn submitter(&self, profile: &str) -> Option<Submitter> {
+        self.election
+            .as_ref()
+            .filter(|page| page.profile_id == profile)
+            .map(|page| Submitter {
+                client: self.client.clone(),
+                token: page.token.clone(),
+                generation: page.generation,
+            })
     }
 
     /// Restricted read capability: shared login/connection pool, no page or write methods.
@@ -394,36 +492,17 @@ impl Session {
         Ok(())
     }
 
-    /// Used only after the daemon's submission grant; must not initialize a page here.
-    pub(crate) async fn submit_ready(
-        &mut self,
-        profile: &str,
-        lesson: &str,
-        select: bool,
-    ) -> Result<String> {
-        let Some(page) = self.election.as_ref().filter(|p| p.profile_id == profile) else {
-            bail!("选课上下文未就绪");
-        };
-        let token = if select { &page.token } else { "undefined" };
-        let result = batch_operate(self, profile, lesson, token, select).await;
-        if let Ok(body) = &result
-            && selection_session_expired(body)
-        {
-            self.invalidate_election();
-        }
-        result
-    }
-
     // The sole defaultPage request + state transition. Invalid before the first await,
     // so errors and cancellation cannot leave a locally stale page behind.
     async fn reload_page(&mut self, profile_id: &str) -> Result<String> {
         self.invalidate_election();
         let started = Instant::now();
-        let url = format!(
-            "{BASE_URL}/stdElectCourse!defaultPage.action?electionProfile.id={}",
-            urlencoding(profile_id)
-        );
-        let response = self.get_with_retry(&url, HeaderMap::new(), None).await?;
+        let mut url = Url::parse(&format!("{BASE_URL}/stdElectCourse!defaultPage.action"))?;
+        url.query_pairs_mut()
+            .append_pair("electionProfile.id", profile_id);
+        let response = self
+            .get_with_retry(url.as_str(), HeaderMap::new(), None)
+            .await?;
         reject_redirect(&response, "defaultPage")?;
         let body = response
             .error_for_status()?
@@ -431,10 +510,12 @@ impl Session {
             .await
             .context("读取 defaultPage 失败")?;
         let token = parse_elec_session_time(&body)?;
+        self.generation += 1;
         self.election = Some(ElectionPage {
             profile_id: profile_id.into(),
             token,
             opened_at: Instant::now(),
+            generation: self.generation,
         });
         eprintln!(
             "计时：打开选课页面 {}ms（含 GET 重试）",
@@ -466,12 +547,13 @@ pub(crate) struct CountReader {
 
 impl CountReader {
     pub(crate) async fn fetch(&self) -> Result<HashMap<String, LessonCount>> {
+        let mut url = Url::parse(&format!("{BASE_URL}/stdElectCourse!queryStdCount.action"))?;
+        url.query_pairs_mut()
+            .append_pair("profileId", &self.profile);
         let response = self
             .client
-            .get(format!(
-                "{BASE_URL}/stdElectCourse!queryStdCount.action?profileId={}",
-                urlencoding(&self.profile)
-            ))
+            .get(url)
+            .timeout(Duration::from_secs(10))
             .send()
             .await?;
         reject_redirect(&response, "名额查询")?;
@@ -501,11 +583,9 @@ pub(crate) async fn fetch_elected_lesson_ids(
 }
 
 async fn fetch_lesson_mapping(session: &Session, profile_id: &str) -> Result<Vec<Lesson>> {
-    let raw = fetch_payload(
-        session,
-        &format!("{BASE_URL}/stdElectCourse!data.action?profileId={profile_id}"),
-    )
-    .await?;
+    let mut url = Url::parse(&format!("{BASE_URL}/stdElectCourse!data.action"))?;
+    url.query_pairs_mut().append_pair("profileId", profile_id);
+    let raw = fetch_payload(session, url.as_str()).await?;
     tokio::task::spawn_blocking(move || parse_lesson_payload(&raw))
         .await
         .context("课程映射解析任务异常")?
@@ -515,11 +595,9 @@ async fn fetch_lesson_counts(
     session: &Session,
     profile_id: &str,
 ) -> Result<HashMap<String, LessonCount>> {
-    let raw = fetch_payload(
-        session,
-        &format!("{BASE_URL}/stdElectCourse!queryStdCount.action?profileId={profile_id}"),
-    )
-    .await?;
+    let mut url = Url::parse(&format!("{BASE_URL}/stdElectCourse!queryStdCount.action"))?;
+    url.query_pairs_mut().append_pair("profileId", profile_id);
+    let raw = fetch_payload(session, url.as_str()).await?;
     tokio::task::spawn_blocking(move || parse_count_payload(&raw))
         .await
         .context("容量解析任务异常")?
@@ -536,7 +614,7 @@ async fn fetch_payload(session: &Session, url: &str) -> Result<String> {
 }
 
 async fn batch_operate(
-    session: &Session,
+    client: &Client,
     profile_id: &str,
     lesson_id: &str,
     elec_session_time: &str,
@@ -547,31 +625,26 @@ async fn batch_operate(
     } else {
         format!("{lesson_id}:false")
     };
-    let profile_id = urlencoding(profile_id);
-    let url = format!(
-        "{BASE_URL}/stdElectCourse!batchOperator.action?profileId={profile_id}&elecSessionTime={}",
-        urlencoding(elec_session_time)
-    );
+    let mut referer_url = Url::parse(&format!("{BASE_URL}/stdElectCourse!defaultPage.action"))?;
+    referer_url
+        .query_pairs_mut()
+        .append_pair("electionProfile.id", profile_id);
     let mut headers = HeaderMap::new();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/x-www-form-urlencoded"),
-    );
     headers.insert(
         "x-requested-with",
         HeaderValue::from_static("XMLHttpRequest"),
     );
-    headers.insert(
-        REFERER,
-        HeaderValue::from_str(&format!(
-            "{BASE_URL}/stdElectCourse!defaultPage.action?electionProfile.id={profile_id}"
-        ))?,
-    );
+    headers.insert(REFERER, HeaderValue::from_str(referer_url.as_str())?);
+    let mut url = Url::parse(&format!("{BASE_URL}/stdElectCourse!batchOperator.action"))?;
+    url.query_pairs_mut()
+        .append_pair("profileId", profile_id)
+        .append_pair("elecSessionTime", elec_session_time);
     let started = Instant::now();
     let result = async {
-        let response = session
-            .request(Method::POST, &url, headers, None)
-            .body(format!("operator0={}", urlencoding(&operator)))
+        let response = client
+            .post(url)
+            .headers(headers)
+            .form(&[("operator0", operator.as_str())])
             .send()
             .await
             .map_err(reqwest::Error::without_url)

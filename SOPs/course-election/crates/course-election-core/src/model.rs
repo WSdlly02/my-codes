@@ -115,18 +115,6 @@ pub struct LessonCount {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct LessonRef {
-    #[serde(default)]
-    pub id: i64,
-    #[serde(default)]
-    pub no: String,
-    #[serde(default)]
-    pub code: String,
-    #[serde(default)]
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LessonMappingCache {
     #[serde(default, rename = "profileId")]
     pub profile_id: String,
@@ -136,14 +124,6 @@ pub struct LessonMappingCache {
     pub source_url: String,
     #[serde(default)]
     pub lessons: Vec<Lesson>,
-    #[serde(default, rename = "byLessonId")]
-    pub by_lesson_id: HashMap<String, LessonRef>,
-    #[serde(default, rename = "byName")]
-    pub by_name: HashMap<String, Vec<String>>,
-    #[serde(default, rename = "byCode")]
-    pub by_code: HashMap<String, Vec<String>>,
-    #[serde(default, rename = "byTeacher")]
-    pub by_teacher: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

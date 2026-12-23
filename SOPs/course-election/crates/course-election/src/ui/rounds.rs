@@ -9,14 +9,25 @@ use gpui_kit::{Context, Div, Entity, Window, prelude::*, px, rgb};
 impl Desk {
     pub(super) fn service_panel(&self, cx: &Context<Self>) -> Div {
         let service = &self.service;
+        let server = self.client.server().to_string();
         let directory = std::env::current_dir()
             .unwrap_or_default()
             .display()
             .to_string();
         let mut body = col()
             .gap(px(16.))
-            .child(label("数据目录", 13., MUTED))
-            .child(label(directory.clone(), 14., INK));
+            .child(
+                col()
+                    .gap(px(4.))
+                    .child(label("服务地址", 13., MUTED))
+                    .child(mono(server, 14., INK)),
+            )
+            .child(
+                col()
+                    .gap(px(4.))
+                    .child(label("本地目录（离线缓存与导出）", 13., MUTED))
+                    .child(label(directory.clone(), 14., INK)),
+            );
         if !service.online() {
             // A Nix build or a local Cargo build need not have been added to PATH.
             let binary = std::env::current_exe()
@@ -27,11 +38,14 @@ impl Desk {
                     || "course-electiond".into(),
                     |path| shell_quote(&path.display().to_string()),
                 );
-            let command = format!("{binary} --data-dir {}", shell_quote(&directory));
+            let command = format!(
+                "{binary} --listen 127.0.0.1:4150 --data-dir {}",
+                shell_quote(&directory)
+            );
             return body
                 .child(bold("正在离线浏览", 19., INK))
                 .child(label(
-                    "请在凭据文件所在目录启动选课服务。客户端会自动重连，凭据由服务读取。",
+                    "请启动选课服务，或通过 --server 指向远程服务地址。客户端会自动重连，凭据仅由服务端读取。",
                     15.,
                     MUTED,
                 ))

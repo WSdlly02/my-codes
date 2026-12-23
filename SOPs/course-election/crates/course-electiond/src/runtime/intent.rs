@@ -215,6 +215,7 @@ mod tests {
         let (capacity, capacity_rx) = watch::channel(Some(read(true)));
         let (progress_tx, progress) = watch::channel(Progress::default());
         let (context, context_rx) = watch::channel(Context {
+            generation: 1,
             profile: Some("1".into()),
             reader: None,
         });
@@ -381,6 +382,7 @@ mod tests {
         });
         rig.prepared().await;
         rig.context.send_replace(Context {
+            generation: 2,
             profile: Some("2".into()),
             reader: None,
         });

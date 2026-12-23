@@ -2,8 +2,10 @@
 use course_election_core::{
     cache,
     model::{
-        ArrangeInfo, ChannelEntry, Lesson, LessonCount, LessonCountSnapshot, SelectedSnapshot,
+        ArrangeInfo, ChannelEntry, Lesson, LessonCount, LessonCountSnapshot, LessonMappingCache,
+        SelectedSnapshot,
     },
+    protocol::{CatalogSnapshot, RoundsSnapshot},
 };
 use std::collections::HashMap;
 
@@ -17,8 +19,15 @@ pub struct Rounds {
 
 impl Rounds {
     pub fn read() -> Self {
-        let mut channels = cache::load_channel_cache().unwrap_or_default().channels;
-        let cached = cache::cached_profiles();
+        Self::from_snapshot(RoundsSnapshot {
+            channels: cache::load_channel_cache().unwrap_or_default().channels,
+            cached: cache::cached_profiles(),
+        })
+    }
+
+    pub fn from_snapshot(snapshot: RoundsSnapshot) -> Self {
+        let mut channels = snapshot.channels;
+        let cached = snapshot.cached;
         // Old rounds may no longer be listed by the school.
         for id in &cached {
             if !channels.iter().any(|c| c.profile_id == *id) {
@@ -78,6 +87,75 @@ fn optional<T>(result: anyhow::Result<T>, errors: &mut Vec<String>) -> Option<T>
 }
 
 impl Catalog {
+    pub fn from_parts(
+        profile: String,
+        mapping: Option<LessonMappingCache>,
+        counts: Option<LessonCountSnapshot>,
+        selected: Option<SelectedSnapshot>,
+    ) -> Self {
+        let mut data = Self {
+            profile,
+            updated: mapping.as_ref().map(|m| m.fetched_at.timestamp_millis()),
+            lessons: mapping.map(|m| m.lessons).unwrap_or_default(),
+            counts,
+            selected,
+            ..Self::default()
+        };
+        data.index();
+        data
+    }
+
+    pub fn apply_remote(&mut self, snapshot: CatalogSnapshot) {
+        if self.profile != snapshot.profile {
+            *self = Self::from_parts(
+                snapshot.profile,
+                snapshot.mapping,
+                snapshot.counts,
+                snapshot.selected,
+            );
+            return;
+        }
+        let mut reindex = false;
+        if let Some(mapping) = snapshot.mapping {
+            self.updated = Some(mapping.fetched_at.timestamp_millis());
+            self.lessons = mapping.lessons;
+            reindex = true;
+        } else if snapshot.mapping_at_ms.is_none() && self.updated.is_some() {
+            self.updated = None;
+            self.lessons.clear();
+            reindex = true;
+        }
+        if let Some(counts) = snapshot.counts {
+            self.counts = Some(counts);
+        } else if snapshot.counts_at_ms.is_none() {
+            self.counts = None;
+        }
+        if let Some(selected) = snapshot.selected {
+            self.selected = Some(selected);
+            reindex = true;
+        } else if snapshot.selected_at_ms.is_none() && self.selected.is_some() {
+            self.selected = None;
+            reindex = true;
+        }
+        self.errors.clear();
+        if reindex {
+            // Strip prior snapshot-only placeholder rows before re-indexing.
+            self.lessons
+                .truncate(self.mapped_len.min(self.lessons.len()));
+            self.index();
+        }
+    }
+
+    pub fn counts_at_ms(&self) -> Option<i64> {
+        self.counts
+            .as_ref()
+            .map(|c| c.fetched_at.timestamp_millis())
+    }
+
+    pub fn selected_at_ms(&self) -> Option<i64> {
+        self.selected.as_ref().map(|s| s.at_ms)
+    }
+
     pub fn read(profile: String) -> Self {
         if profile.is_empty() || !profile.bytes().all(|b| b.is_ascii_digit()) {
             return Self {

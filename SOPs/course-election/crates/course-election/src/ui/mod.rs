@@ -12,7 +12,7 @@ mod timetable;
 
 use crate::{
     catalog::{Catalog, Filter, Rounds},
-    client::{Client, Snapshot},
+    client::Client,
 };
 use course_election_core::protocol::{IntentView, LogEvent, Status};
 use dialogs::Dialog;
@@ -106,6 +106,7 @@ struct Service {
     disconnected: Option<String>,
     jobs: Vec<IntentView>,
     logs: Vec<LogEvent>,
+    latest_log: u64,
     // The daemon keeps only active intents. Retain this window's wait results separately.
     completed: VecDeque<IntentView>,
     pending: HashSet<(String, i64)>,

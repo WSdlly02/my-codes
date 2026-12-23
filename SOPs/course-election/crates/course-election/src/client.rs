@@ -1,7 +1,7 @@
-//! HTTP over the daemon's Unix socket. All I/O runs outside the GPUI event loop.
+//! HTTP RPC client over TCP/IP. All I/O runs outside the GPUI event loop.
 use anyhow::{Context, Result, bail, ensure};
 use course_election_core::protocol::{
-    Command, IntentView, LogEvent, Response, SOCKET_FILE, Status,
+    CatalogSnapshot, Command, PollSnapshot, Response, RoundsSnapshot,
 };
 use std::{
     io::Write,
@@ -13,37 +13,73 @@ use tokio::runtime::Handle;
 #[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
+    server: String,
+    endpoint: String,
     runtime: Handle,
 }
 
-pub struct Snapshot {
-    pub status: Status,
-    pub jobs: Vec<IntentView>,
-    pub logs: Vec<LogEvent>,
+pub fn normalize_server(input: &str) -> Result<String> {
+    let trimmed = input.trim().trim_end_matches('/');
+    ensure!(!trimmed.is_empty(), "服务地址不能为空");
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let url =
+        reqwest::Url::parse(&candidate).with_context(|| format!("无效的服务地址: {input}"))?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https") && url.host().is_some(),
+        "服务地址必须是 http:// 或 https:// 地址"
+    );
+    Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
 impl Client {
-    pub fn new(runtime: Handle) -> Result<Self> {
+    pub fn new(runtime: Handle, server: String) -> Result<Self> {
+        let server = normalize_server(&server)?;
+        let endpoint = format!("{server}/v1/command");
         let http = reqwest::Client::builder()
-            .unix_socket(SOCKET_FILE)
             .no_proxy()
+            .tcp_nodelay(true)
+            .tcp_keepalive(Duration::from_secs(15))
             .retry(reqwest::retry::never())
             .build()?;
-        Ok(Self { http, runtime })
+        Ok(Self {
+            http,
+            server,
+            endpoint,
+            runtime,
+        })
+    }
+
+    pub fn server(&self) -> &str {
+        &self.server
     }
 
     pub fn send(&self, command: Command) -> impl Future<Output = Result<Response>> + use<> {
         let http = self.http.clone();
+        let endpoint = self.endpoint.clone();
+        let server = self.server.clone();
         let task = self.runtime.spawn(async move {
             // A waiting intent can outlive the window. Never replay a write after disconnect.
-            let mut request = http.post("http://daemon/v1/command").json(&command);
-            if matches!(command, Command::Status | Command::Jobs | Command::Logs) {
-                request = request.timeout(Duration::from_secs(3));
+            let mut request = http.post(&endpoint).json(&command);
+            match command {
+                Command::Status
+                | Command::Jobs
+                | Command::Logs
+                | Command::Poll { .. }
+                | Command::Rounds => {
+                    request = request.timeout(Duration::from_secs(4));
+                }
+                Command::Catalog { .. } => {
+                    request = request.timeout(Duration::from_secs(15));
+                }
+                _ => {}
             }
-            let response = request
-                .send()
-                .await
-                .context("无法连接选课服务，请检查数据目录和 course-electiond")?;
+            let response = request.send().await.with_context(|| {
+                format!("无法连接选课服务 {server}，请检查网络和 course-electiond")
+            })?;
             if !response.status().is_success() {
                 bail!("{}", response.text().await?);
             }
@@ -55,17 +91,39 @@ impl Client {
         async move { task.await.context("后台请求意外终止")? }
     }
 
-    pub async fn snapshot(&self) -> Result<Snapshot> {
-        let Response::Status(status) = self.send(Command::Status).await? else {
+    pub async fn poll(&self, since_log: u64) -> Result<PollSnapshot> {
+        let Response::Poll(snapshot) = self.send(Command::Poll { since_log }).await? else {
             bail!("无法读取服务状态");
         };
-        let Response::Jobs(jobs) = self.send(Command::Jobs).await? else {
-            bail!("无法读取任务");
+        Ok(snapshot)
+    }
+
+    pub async fn rounds(&self) -> Result<RoundsSnapshot> {
+        let Response::Rounds(snapshot) = self.send(Command::Rounds).await? else {
+            bail!("无法读取轮次列表");
         };
-        let Response::Logs { events: logs, .. } = self.send(Command::Logs).await? else {
-            bail!("无法读取日志");
+        Ok(snapshot)
+    }
+
+    pub async fn catalog(
+        &self,
+        profile: String,
+        since_mapping_ms: Option<i64>,
+        since_counts_ms: Option<i64>,
+        since_selected_ms: Option<i64>,
+    ) -> Result<CatalogSnapshot> {
+        let Response::Catalog(snapshot) = self
+            .send(Command::Catalog {
+                profile,
+                since_mapping_ms,
+                since_counts_ms,
+                since_selected_ms,
+            })
+            .await?
+        else {
+            bail!("无法读取课程快照");
         };
-        Ok(Snapshot { status, jobs, logs })
+        Ok(snapshot)
     }
 }
 
@@ -106,6 +164,24 @@ pub fn save_schedule(path: &Path, html: &str) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn normalizes_server_addresses() {
+        assert_eq!(
+            normalize_server("100.64.0.10:4150").unwrap(),
+            "http://100.64.0.10:4150"
+        );
+        assert_eq!(
+            normalize_server("http://127.0.0.1:4150/").unwrap(),
+            "http://127.0.0.1:4150"
+        );
+        assert_eq!(
+            normalize_server("https://elect.internal/").unwrap(),
+            "https://elect.internal"
+        );
+        assert!(normalize_server("").is_err());
+        assert!(normalize_server("ftp://127.0.0.1:4150").is_err());
+    }
 
     #[test]
     fn exports_are_private_and_never_clobber_prior_work() {

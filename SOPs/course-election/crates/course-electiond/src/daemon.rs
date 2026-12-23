@@ -1,23 +1,29 @@
 use crate::{api, runtime::Runtime};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use course_election_core::protocol::{RUNTIME_DIR, SOCKET_FILE};
-use std::{fs, future::IntoFuture, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+use course_election_core::protocol::{DEFAULT_LISTEN, RUNTIME_DIR};
+use std::{
+    fs, future::IntoFuture, net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf,
+    time::Duration,
+};
 use tokio::{
-    net::UnixListener,
+    net::TcpListener,
     signal::unix::{SignalKind, signal},
 };
 use tokio_util::sync::CancellationToken;
 
 /// 选课后台：持有登录会话并执行意图。前台运行，Ctrl-C 或 SIGTERM 优雅退出。
 ///
-/// 通过 <数据目录>/cache/runtime/daemon.sock 接收 course-election 的指令；同一数据目录只能运行一个实例。
+/// 通过 TCP HTTP 接口接收 course-election 或脚本指令；同一数据目录只能运行一个实例。
 #[derive(Parser)]
 #[command(name = "course-electiond", version)]
 struct Args {
-    /// 数据目录（存放 Cookie、课程缓存和 socket），须已存在
+    /// 数据目录（存放 Cookie、课程缓存和进程锁），须已存在
     #[arg(long, default_value = ".")]
     data_dir: PathBuf,
+    /// HTTP 监听地址（默认仅监听本机回环；跨机访问请绑定内网/组网地址并由防火墙保护）
+    #[arg(long, default_value = DEFAULT_LISTEN)]
+    listen: SocketAddr,
     /// 登录凭据文件，相对路径以 daemon 启动目录为准；每次 login 重新读取
     #[arg(long, default_value = ".env")]
     credentials: PathBuf,
@@ -42,9 +48,10 @@ pub(crate) async fn run() -> Result<()> {
     fs::set_permissions(RUNTIME_DIR, fs::Permissions::from_mode(0o700))?;
     let lock = fs::File::create(format!("{RUNTIME_DIR}/daemon.lock"))?;
     lock.try_lock().context("该数据目录已有 daemon 正在运行")?;
-    // Holding the lock, any existing socket is a leftover from a crash.
-    let _ = fs::remove_file(SOCKET_FILE);
-    let listener = UnixListener::bind(SOCKET_FILE)?;
+    let listener = TcpListener::bind(args.listen)
+        .await
+        .with_context(|| format!("监听 {} 失败", args.listen))?;
+    let bound = listener.local_addr()?;
 
     let shutdown = CancellationToken::new();
     let mut terminate = signal(SignalKind::terminate())?;
@@ -57,7 +64,7 @@ pub(crate) async fn run() -> Result<()> {
         on_signal.cancel();
     });
 
-    let runtime = Runtime::start(args.poll, credentials)?;
+    let runtime = Runtime::start(args.poll, credentials, bound)?;
     let server = tokio::spawn(
         axum::serve(listener, api::router(runtime.clone()))
             .with_graceful_shutdown(shutdown.clone().cancelled_owned())
@@ -67,6 +74,5 @@ pub(crate) async fn run() -> Result<()> {
     // Ends intents first, so requests waiting on them can answer before the server stops.
     runtime.shutdown().await;
     server.await??;
-    let _ = fs::remove_file(SOCKET_FILE);
     Ok(())
 }
