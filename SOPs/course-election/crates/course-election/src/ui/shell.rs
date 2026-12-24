@@ -140,13 +140,12 @@ impl Desk {
         } else if let Some(err) = error {
             (err.clone(), RED)
         } else if self.browser.loading {
-            ("正在读取本地课程…".to_owned(), MUTED)
+            ("正在读取课程…".to_owned(), MUTED)
         } else {
             let info = match self.page {
-                Page::Courses if data.profile.is_empty() => format!(
-                    "数据目录  {}",
-                    std::env::current_dir().unwrap_or_default().display()
-                ),
+                Page::Courses if data.profile.is_empty() => {
+                    format!("离线缓存  {}", self.mirror.files.root.display())
+                }
                 Page::Courses => format!(
                     "课程更新  {}      名额更新  {}",
                     timestamp(data.updated),

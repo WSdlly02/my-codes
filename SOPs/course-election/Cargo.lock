@@ -1356,15 +1356,17 @@ dependencies = [
 
 [[package]]
 name = "course-election"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "chrono",
  "chrono-tz",
  "clap",
  "course-election-core",
+ "dirs 6.0.0",
  "gpui-kit",
  "humantime",
+ "percent-encoding",
  "reqwest 0.13.5",
  "tempfile",
  "tokio",
@@ -1372,18 +1374,19 @@ dependencies = [
 
 [[package]]
 name = "course-election-core"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "chrono",
  "chrono-tz",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
 name = "course-election-login"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1399,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "course-electiond"
-version = "4.0.0"
+version = "5.0.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1415,7 +1418,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
- "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]
@@ -7480,7 +7482,6 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
- "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

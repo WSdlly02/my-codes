@@ -9,8 +9,8 @@ use std::{
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
+    sync::watch,
 };
-use tokio_util::sync::CancellationToken;
 
 /// 选课后台：持有登录会话并执行意图。前台运行，Ctrl-C 或 SIGTERM 优雅退出。
 ///
@@ -53,24 +53,26 @@ pub(crate) async fn run() -> Result<()> {
         .with_context(|| format!("监听 {} 失败", args.listen))?;
     let bound = listener.local_addr()?;
 
-    let shutdown = CancellationToken::new();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let mut terminate = signal(SignalKind::terminate())?;
-    let on_signal = shutdown.clone();
     tokio::spawn(async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = terminate.recv() => {}
         }
-        on_signal.cancel();
+        let _ = shutdown_tx.send(true);
     });
 
     let runtime = Runtime::start(args.poll, credentials, bound)?;
+    let mut server_shutdown = shutdown_rx.clone();
     let server = tokio::spawn(
         axum::serve(listener, api::router(runtime.clone()))
-            .with_graceful_shutdown(shutdown.clone().cancelled_owned())
+            .with_graceful_shutdown(async move {
+                let _ = server_shutdown.wait_for(|&stop| stop).await;
+            })
             .into_future(),
     );
-    shutdown.cancelled().await;
+    let _ = shutdown_rx.wait_for(|&stop| stop).await;
     // Ends intents first, so requests waiting on them can answer before the server stops.
     runtime.shutdown().await;
     server.await??;

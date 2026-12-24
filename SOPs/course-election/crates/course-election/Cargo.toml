@@ -13,6 +13,11 @@ chrono-tz.workspace = true
 clap.workspace = true
 gpui-kit = "1"
 humantime.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["rustls"] }
+dirs = "6"
+percent-encoding = "2"
 tempfile = "3"
 tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net", "io-util"] }

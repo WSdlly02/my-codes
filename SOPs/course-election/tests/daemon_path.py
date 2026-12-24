@@ -5,11 +5,14 @@ Run after cargo build -p course-electiond: python3 tests/daemon_path.py
 """
 
 import concurrent.futures
+import errno
 import http.server
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
 import fixture
@@ -35,8 +38,18 @@ class Reply(http.server.BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(url.query)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
         server.log.append((self.command, url.path, query, body))
+        semester = "semester.id=415" in self.headers.get("Cookie", "").split("; ")
+        if semester != ("courseTableForStd" in url.path):
+            server.errors.append(f"wrong semester cookie scope: {url.path}")
+        token_at_arrival = server.token
+        if "batchOperator" in url.path and server.hold_post:
+            server.post_started.set()
+            assert server.resume_post.wait(10), "test did not release the pending POST"
         status = 200
         if url.path.endswith("/courseTableForStd.action"):
+            if server.hold_export:
+                server.export_started.set()
+                assert server.resume_export.wait(10), "test did not release the export"
             data = 'if(jQuery("#courseTableType").val()=="std"){bg.form.addInput(form,"ids","123456");}'
         elif "courseTableForStd!courseTable" in url.path:
             form = urllib.parse.parse_qs(body)
@@ -73,7 +86,7 @@ class Reply(http.server.BaseHTTPRequestHandler):
         elif "batchOperator" in url.path:
             server.post_times.append(time.time())
             operator = urllib.parse.parse_qs(body)["operator0"][0]
-            expected = "undefined" if ":false" in operator else str(server.token)
+            expected = "undefined" if ":false" in operator else str(token_at_arrival)
             if query.get("elecSessionTime") != [expected]:
                 server.errors.append("wrong token")
             time.sleep(server.delay)
@@ -89,6 +102,11 @@ class Reply(http.server.BaseHTTPRequestHandler):
             status, data = 500, "unexpected"
         raw = data.encode()
         self.send_response(status)
+        if server.rotate_cookie:
+            if "defaultPage" in url.path:
+                self.send_header("Set-Cookie", "SESSION=initial; Path=/; Secure")
+            if "batchOperator" in url.path:
+                self.send_header("Set-Cookie", "SESSION=refreshed; Path=/; Secure")
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
@@ -96,9 +114,23 @@ class Reply(http.server.BaseHTTPRequestHandler):
             self.wfile.write(raw)
 
 
+def open_fifo_writer(path):
+    # ENXIO means the daemon has not opened the read end yet. Bound the wait
+    # so a failed lookup cannot leave the test stuck opening the FIFO.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            return os.fdopen(os.open(path, os.O_WRONLY | os.O_NONBLOCK), "w")
+        except OSError as error:
+            if error.errno != errno.ENXIO or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 def main():
     with tempfile.TemporaryDirectory() as directory:
         proxy, env = fixture.start_proxy(directory, Reply)
+        proxy.hold_export = proxy.hold_post = proxy.rotate_cookie = False
         proxy.log, proxy.post_times, proxy.prewarms = [], [], 0
         proxy.full, proxy.delay, proxy.token = True, 0, 20260923100000
         proxy.post_status, proxy.post_reply = 200, "选课成功"
@@ -134,7 +166,7 @@ def main():
                     }
                     return rpc({"command": "add", "spec": spec, "wait": False})["id"]
 
-                def fire(lesson, select=True, attempts=1, at_ms=None):
+                def fire_command(lesson, select=True, attempts=1, at_ms=None, wait=True):
                     spec = {
                         "lesson": str(lesson),
                         "kind": "fire",
@@ -143,9 +175,10 @@ def main():
                         "attempts": attempts,
                         "interval_ms": 300,
                     }
-                    return rpc({"command": "add", "spec": spec, "wait": True})[
-                        "progress"
-                    ]
+                    return {"command": "add", "spec": spec, "wait": wait}
+
+                def fire(lesson, **options):
+                    return rpc(fire_command(lesson, **options))["progress"]
 
                 def running(i):
                     return i in [j["id"] for j in rpc({"command": "jobs"})]
@@ -164,6 +197,20 @@ def main():
 
                 def reads():
                     return sum("queryStdCount" in row[1] for row in proxy.log)
+
+                def delayed_fire(switch, attempts=1):
+                    proxy.post_started = threading.Event()
+                    proxy.resume_post = threading.Event()
+                    proxy.hold_post = True
+                    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                        pending = pool.submit(fire, 105, attempts=attempts)
+                        try:
+                            assert proxy.post_started.wait(5)
+                            switch()
+                        finally:
+                            proxy.hold_post = False
+                            proxy.resume_post.set()
+                        return pending.result(timeout=5)
 
                 # Second daemon on same data-dir is rejected by daemon.lock.
                 second_cmd = [
@@ -187,21 +234,81 @@ def main():
                 }
                 assert rpc({"command": "status"})["profile"] is None
                 maintain("use_profile", id="3112")
+
+                # Hold a real name lookup inside load_mapping_cache, without timing sleeps.
+                # Returning to the same ID must not make the old lookup valid again.
+                mapping_path = cwd / "cache/mapping_3112.json"
+                os.mkfifo(mapping_path)
+                with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                    for switch_back in (False, True):
+                        lookup = pool.submit(fixture.post, addr, fire_command("Test"), 409)
+                        with open_fifo_writer(mapping_path) as writer:
+                            maintain("use_profile", id="3113")
+                            if switch_back:
+                                maintain("use_profile", id="3112")
+                            json.dump(
+                                {"profileId": "3112", "lessons": [{"id": 105, "name": "Test"}]},
+                                writer,
+                            )
+                        assert "轮次已切换" in lookup.result(timeout=5)
+                        assert not posts() and not rpc({"command": "jobs"})
+                        if not switch_back:
+                            maintain("use_profile", id="3112")
+                mapping_path.unlink()
+                mapping_path.write_text(json.dumps({
+                    "profileId": "3113", "lessons": [{"id": 105, "name": "Test"}],
+                }))
+                assert "目录与当前轮次不符" in fixture.post(addr, fire_command("Test"), 409)
+                assert not posts()
                 maintain("sync_courses")
                 maintain("sync_selected")
 
-                # Aggregated Poll (incremental logs) + Remote Rounds & conditional Catalog snapshots.
-                polled = rpc({"command": "poll", "since_log": 0})
+                # Aggregated Poll (instance_id + incremental/reset logs + CacheVersions) + Remote Rounds & conditional Catalog snapshots.
+                polled = rpc({"command": "poll", "since_log": 0, "view_profile": "3112"})
+                assert polled["instance_id"] > 0
                 assert polled["status"]["profile"] == "3112"
+                assert not polled["logs_reset"]
                 assert polled["latest_log"] == len(polled["logs"]) and polled["latest_log"] > 0
-                polled_again = rpc({"command": "poll", "since_log": polled["latest_log"]})
+                assert polled["versions"]["view_profile"] == "3112"
+                assert "3112" in polled["versions"]["cached_profiles"]
+                assert polled["versions"]["mapping_at_ms"] is not None
+                assert polled["versions"]["counts_at_ms"] is not None
+                assert polled["versions"]["selected_at_ms"] is not None
+
+                polled_again = rpc(
+                    {
+                        "command": "poll",
+                        "since_instance": polled["instance_id"],
+                        "since_log": polled["latest_log"],
+                        "view_profile": "3112",
+                    }
+                )
+                assert polled_again["instance_id"] == polled["instance_id"]
+                assert not polled_again["logs_reset"]
                 assert polled_again["logs"] == []
+
+                # Mismatched since_instance resets logs in one round-trip even when since_log == latest_log.
+                polled_restarted = rpc(
+                    {
+                        "command": "poll",
+                        "since_instance": polled["instance_id"] + 1,
+                        "since_log": polled["latest_log"],
+                        "view_profile": "3112",
+                    }
+                )
+                assert polled_restarted["logs_reset"]
+                assert len(polled_restarted["logs"]) == polled["latest_log"]
 
                 rounds = rpc({"command": "rounds"})
                 assert "3112" in rounds["cached"]
+                assert rounds["cached"] == polled["versions"]["cached_profiles"]
+                assert rounds["channels_at_ms"] == polled["versions"]["channels_at_ms"]
                 cat = rpc({"command": "catalog", "profile": "3112"})
                 assert cat["mapping"]["lessons"][0]["no"] == "ABC_001"
                 assert cat["selected"]["selected"] == {"105": True}
+                assert cat["mapping_at_ms"] == polled["versions"]["mapping_at_ms"]
+                assert cat["counts_at_ms"] == polled["versions"]["counts_at_ms"]
+                assert cat["selected_at_ms"] == polled["versions"]["selected_at_ms"]
                 cat_cached = rpc(
                     {
                         "command": "catalog",
@@ -238,6 +345,28 @@ def main():
                 )
                 rpc({"command": "cancel", "id": observed["id"]})
                 until(lambda: not running(observed["id"]))
+
+                # A blocked schedule export must allow cancellation and independent
+                # timer-driven submissions before the school replies to the export.
+                proxy.export_started = threading.Event()
+                proxy.resume_export = threading.Event()
+                proxy.hold_export = True
+                with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                    at_ms = int(time.time() * 1000) + 1000
+                    job = rpc(fire_command("Test", at_ms=at_ms, wait=False))
+                    assert job["spec"]["lesson"] == "105"
+                    export = pool.submit(maintain, "export_schedule", semester="415")
+                    try:
+                        assert proxy.export_started.wait(5)
+                        cancel = pool.submit(rpc, {"command": "cancel", "id": job["id"]})
+                        progress = cancel.result(timeout=3)["progress"]
+                        assert progress["phase"] == "cancelled" and progress["attempts"] == 0
+                        assert fire(108, at_ms=at_ms + 100)["phase"] == "succeeded"
+                        assert posts() == 1 and not export.done()
+                    finally:
+                        proxy.hold_export = False
+                        proxy.resume_export.set()
+                    assert export.result(timeout=5) == schedule
 
                 # Concurrent fire submissions fly in parallel instead of queuing behind a slow POST.
                 proxy.delay, count = 1.2, posts()
@@ -352,22 +481,70 @@ def main():
                 assert len(lost) == 2, lost
                 proxy.login_lost = False
 
-                # Logout cancels everything and clears the login record.
+                # Logout cancels everything and clears the login record and stale capacity errors.
                 maintain("logout")
                 until(lambda: ended(e, "已取消") and rpc({"command": "jobs"}) == [])
-                assert rpc({"command": "status"})["login_lost_at_ms"] is None
+                st_after_logout = rpc({"command": "status"})
+                assert st_after_logout["login_lost_at_ms"] is None
+                assert st_after_logout["read_error"] is None
+                assert st_after_logout["counts_at_ms"] is None
 
+                # A -> B -> A during an in-flight rejection must not revive an old retry.
+                def switch_back():
+                    maintain("use_profile", id="3113")
+                    maintain("use_profile", id="3112")
+
+                maintain("use_profile", id="3112")
+                proxy.post_reply, count = "选课失败:未开放", posts()
+                end = delayed_fire(switch_back, attempts=2)
+                assert (end["phase"], posts()) == ("cancelled", count + 1), end
+
+                # A page refresh alone must not cancel the retry or invalidate the new page.
+                proxy.post_reply = "选课失败:同时打开多个选课页面，请至最新页面进行操作"
+                assert delayed_fire(lambda: maintain("sync_selected"))["phase"] == "failed"
+                assert rpc({"command": "status"})["context_ready"]
+                proxy.post_reply = "选课失败:未开放"
+                assert delayed_fire(lambda: maintain("sync_selected"), attempts=2)["attempts"] == 2
+
+                # Each new session starts with the same first page generation.
+                def replace_session():
+                    maintain("logout")
+                    maintain("use_profile", id="3113")
+
+                replace_session()
+                proxy.post_reply = "选课失败:同时打开多个选课页面，请至最新页面进行操作"
+                assert delayed_fire(replace_session)["phase"] == "failed"
+                assert rpc({"command": "status"})["context_ready"]
+                proxy.login_lost = True
+                assert delayed_fire(replace_session)["phase"] == "unknown"
+                assert rpc({"command": "status"})["login_lost_at_ms"] is None
+                proxy.login_lost = False
+
+                # The last POST rotates a cookie. No subsequent maintenance can flush it.
+                proxy.rotate_cookie, proxy.post_reply = True, "选课成功"
+                maintain("use_profile", id="3112")
+                assert fire(106)["phase"] == "succeeded"
+
+                def cookie_saved():
+                    file = cwd / "cache/cookies.json"
+                    if not file.exists():
+                        return False
+                    cookies = json.loads(file.read_text())["cookies"]
+                    return {c["name"]: c["value"] for c in cookies}.get("SESSION") == "refreshed"
+
+                until(cookie_saved)
                 assert not proxy.errors, proxy.errors
                 daemon.terminate()
                 assert daemon.wait(timeout=10) == 0
                 # Snapshots remain usable after shutdown.
                 cache = cwd / "cache"
+                assert cookie_saved()
                 mapping = json.loads((cache / "mapping_3112.json").read_text())
                 assert mapping["lessons"][0]["no"] == "ABC_001"
                 selected = json.loads((cache / "selected_3112.json").read_text())
                 assert selected["selected"] == {"105": True}
                 print(
-                    "PASS: tcp, poll, remote catalog, concurrent submit, lock, profile guard, shared poller, cancel boundary, reads during POST, profile switch, drop, retries, unknown, timed fire, login loss, logout, cleanup"
+                    "PASS: tcp, poll, remote catalog, concurrent submit, lock, profile guard, stale name lookup, cancellation during export, shared poller, cancel boundary, reads during POST, profile switch, drop, retries, unknown, timed fire, login loss, logout, stale replies, cookie rotation, cleanup"
                 )
             finally:
                 if daemon.poll() is None:

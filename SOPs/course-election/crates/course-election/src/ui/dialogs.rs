@@ -379,7 +379,7 @@ impl Desk {
                 row()
                     .items_end()
                     .gap(px(10.))
-                    .child(form_field("保存路径 · 相对路径从数据目录起算", path))
+                    .child(form_field("保存路径 · 相对路径从导出目录起算", path))
                     .child(
                         action("choose-path", "浏览…", Tone::Outline)
                             .h(px(40.))

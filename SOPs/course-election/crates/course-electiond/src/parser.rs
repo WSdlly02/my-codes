@@ -6,10 +6,10 @@ use regex::Regex;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
-use crate::support::{BASE_URL, normalize_index_key};
 use course_election_core::model::{
     ChannelEntry, Lesson, LessonCount, LessonCountSnapshot, LessonMappingCache,
 };
+use course_election_login::JWXT_BASE as BASE_URL;
 
 static ROW_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<tr>(.*?)</tr>").unwrap());
 static CELL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<td[^>]*>(.*?)</td>").unwrap());
@@ -150,6 +150,10 @@ pub(crate) fn parse_elected_ids(html: &str) -> HashMap<String, bool> {
                 .map(|value| (value.as_str().to_string(), true))
         })
         .collect()
+}
+
+fn normalize_index_key(input: &str) -> String {
+    input.trim().to_lowercase()
 }
 
 pub(crate) fn resolve_lesson_id_by_name(

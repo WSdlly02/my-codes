@@ -19,7 +19,6 @@ axum = "0.8"
 regex = "1.13"
 reqwest = { workspace = true, features = ["charset", "cookies", "form", "gzip", "http2", "rustls"] }
 scraper.workspace = true
-tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

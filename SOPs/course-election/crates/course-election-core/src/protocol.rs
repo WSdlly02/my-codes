@@ -31,7 +31,7 @@ pub enum Trigger {
 pub enum Phase {
     #[default]
     Waiting,
-    /// Handed to the Executor: no longer cancellable.
+    /// Handed off for submission. Cancellation now only stops retries.
     Submitting,
     Succeeded,
     Failed,
@@ -90,10 +90,14 @@ pub enum Command {
         id: u64,
     },
     Logs,
-    /// Aggregated poll: status + running jobs + logs with `sequence > since_log`.
+    /// Authoritative Blackboard snapshot: status + jobs + incremental/reset logs + cache versions.
     Poll {
         #[serde(default)]
+        since_instance: u64,
+        #[serde(default)]
         since_log: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view_profile: Option<String>,
     },
     /// Cached election rounds known to the daemon.
     Rounds,
@@ -122,8 +126,7 @@ pub enum Command {
     Maintenance(Maintenance),
 }
 
-/// Operations executed by the Executor, in order with submissions. Intents whose profile
-/// is no longer the current one end by themselves.
+/// Maintenance operations run one at a time. An export can overlap intent processing.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Maintenance {
@@ -185,16 +188,36 @@ pub struct LogEvent {
     pub message: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CacheVersions {
+    pub channels_at_ms: Option<i64>,
+    #[serde(default)]
+    pub cached_profiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_profile: Option<String>,
+    pub mapping_at_ms: Option<i64>,
+    pub counts_at_ms: Option<i64>,
+    pub selected_at_ms: Option<i64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PollSnapshot {
+    #[serde(default)]
+    pub instance_id: u64,
     pub status: Status,
     pub jobs: Vec<IntentView>,
     pub logs: Vec<LogEvent>,
+    #[serde(default)]
+    pub logs_reset: bool,
     pub latest_log: u64,
+    #[serde(default)]
+    pub versions: CacheVersions,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RoundsSnapshot {
+    #[serde(default)]
+    pub channels_at_ms: Option<i64>,
     pub channels: Vec<ChannelEntry>,
     pub cached: Vec<String>,
 }

@@ -1,6 +1,6 @@
 //! A browser can inspect any local round without changing the daemon's active profile.
 use course_election_core::{
-    cache,
+    cache::Cache,
     model::{
         ArrangeInfo, ChannelEntry, Lesson, LessonCount, LessonCountSnapshot, LessonMappingCache,
         SelectedSnapshot,
@@ -13,19 +13,23 @@ pub const DAYS: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "
 
 #[derive(Default)]
 pub struct Rounds {
+    pub channels_at_ms: Option<i64>,
     pub channels: Vec<ChannelEntry>,
     pub cached: Vec<String>,
 }
 
 impl Rounds {
-    pub fn read() -> Self {
+    pub fn read(cache: &Cache) -> Self {
+        let loaded = cache.load_channel_cache().ok();
         Self::from_snapshot(RoundsSnapshot {
-            channels: cache::load_channel_cache().unwrap_or_default().channels,
-            cached: cache::cached_profiles(),
+            channels_at_ms: loaded.as_ref().map(|c| c.fetched_at.timestamp_millis()),
+            channels: loaded.map(|c| c.channels).unwrap_or_default(),
+            cached: cache.cached_profiles(),
         })
     }
 
     pub fn from_snapshot(snapshot: RoundsSnapshot) -> Self {
+        let channels_at_ms = snapshot.channels_at_ms;
         let mut channels = snapshot.channels;
         let cached = snapshot.cached;
         // Old rounds may no longer be listed by the school.
@@ -38,7 +42,11 @@ impl Rounds {
                 });
             }
         }
-        Self { channels, cached }
+        Self {
+            channels_at_ms,
+            channels,
+            cached,
+        }
     }
 
     pub fn name(&self, id: &str) -> &str {
@@ -115,33 +123,26 @@ impl Catalog {
             );
             return;
         }
-        let mut reindex = false;
-        if let Some(mapping) = snapshot.mapping {
-            self.updated = Some(mapping.fetched_at.timestamp_millis());
-            self.lessons = mapping.lessons;
-            reindex = true;
-        } else if snapshot.mapping_at_ms.is_none() && self.updated.is_some() {
-            self.updated = None;
-            self.lessons.clear();
-            reindex = true;
+        // A missing payload with a timestamp means unchanged, without one it means deleted.
+        let mapping_changed = snapshot.mapping.is_some()
+            || (snapshot.mapping_at_ms.is_none() && self.updated.is_some());
+        let selected_changed = snapshot.selected.is_some()
+            || (snapshot.selected_at_ms.is_none() && self.selected.is_some());
+        if mapping_changed {
+            self.updated = snapshot.mapping_at_ms;
+            self.lessons = snapshot.mapping.map(|m| m.lessons).unwrap_or_default();
+        } else if selected_changed {
+            // Only the old mapping has selected-only placeholders to strip.
+            self.lessons.truncate(self.mapped_len);
         }
-        if let Some(counts) = snapshot.counts {
-            self.counts = Some(counts);
-        } else if snapshot.counts_at_ms.is_none() {
-            self.counts = None;
+        if snapshot.counts.is_some() || snapshot.counts_at_ms.is_none() {
+            self.counts = snapshot.counts;
         }
-        if let Some(selected) = snapshot.selected {
-            self.selected = Some(selected);
-            reindex = true;
-        } else if snapshot.selected_at_ms.is_none() && self.selected.is_some() {
-            self.selected = None;
-            reindex = true;
+        if selected_changed {
+            self.selected = snapshot.selected;
         }
         self.errors.clear();
-        if reindex {
-            // Strip prior snapshot-only placeholder rows before re-indexing.
-            self.lessons
-                .truncate(self.mapped_len.min(self.lessons.len()));
+        if mapping_changed || selected_changed {
             self.index();
         }
     }
@@ -156,37 +157,13 @@ impl Catalog {
         self.selected.as_ref().map(|s| s.at_ms)
     }
 
-    pub fn read(profile: String) -> Self {
-        if profile.is_empty() || !profile.bytes().all(|b| b.is_ascii_digit()) {
-            return Self {
-                errors: vec!["缓存中存在无效的轮次 ID".into()],
-                ..Self::default()
-            };
-        }
+    pub fn read(cache: &Cache, profile: String) -> Self {
         let mut errors = vec![];
-        let mapping = optional(cache::load_mapping_cache(&profile), &mut errors);
-        let selected = optional(cache::load_selected_snapshot(&profile), &mut errors);
-        let counts = optional(cache::load_count_snapshot(&profile), &mut errors);
-        if mapping.as_ref().is_some_and(|m| m.profile_id != profile)
-            || selected.as_ref().is_some_and(|s| s.profile != profile)
-            || counts.as_ref().is_some_and(|c| c.profile_id != profile)
-        {
-            return Self {
-                profile,
-                errors: vec!["缓存中的轮次不匹配，请重新同步".into()],
-                ..Self::default()
-            };
-        }
-        let mut data = Self {
-            profile,
-            updated: mapping.as_ref().map(|m| m.fetched_at.timestamp_millis()),
-            lessons: mapping.map(|m| m.lessons).unwrap_or_default(),
-            counts,
-            selected,
-            errors,
-            ..Self::default()
-        };
-        data.index();
+        let mapping = optional(cache.load_mapping_cache(&profile), &mut errors);
+        let selected = optional(cache.load_selected_snapshot(&profile), &mut errors);
+        let counts = optional(cache.load_count_snapshot(&profile), &mut errors);
+        let mut data = Self::from_parts(profile, mapping, counts, selected);
+        data.errors = errors;
         data
     }
 
@@ -367,6 +344,49 @@ pub fn weeks(state: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_mapping_grows_from_empty_and_replaces_placeholders() {
+        let mut data = Catalog::from_parts("1".into(), None, None, None);
+        let snapshot = |n: i64| CatalogSnapshot {
+            profile: "1".into(),
+            mapping_at_ms: Some(n),
+            counts_at_ms: None,
+            selected_at_ms: Some(1),
+            mapping: Some(LessonMappingCache {
+                profile_id: "1".into(),
+                lessons: (1..=n)
+                    .map(|id| Lesson {
+                        id,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+            counts: None,
+            selected: Some(SelectedSnapshot {
+                profile: "1".into(),
+                at_ms: 1,
+                selected: HashMap::from([("2".into(), true)]),
+            }),
+        };
+        data.apply_remote(snapshot(1));
+        assert!(data.has_details(1));
+        assert!(!data.has_details(2));
+        data.apply_remote(snapshot(3));
+        assert_eq!(data.lessons.len(), 3);
+        assert!(data.has_details(2) && data.has_details(3));
+        let mut delta = snapshot(3);
+        delta.mapping = None;
+        delta.selected.as_mut().unwrap().selected = HashMap::from([("4".into(), true)]);
+        data.apply_remote(delta.clone());
+        assert_eq!(data.lessons.len(), 4);
+        delta.selected = None;
+        delta.selected_at_ms = None;
+        data.apply_remote(delta);
+        assert_eq!(data.lessons.len(), 3);
+        assert!(data.find(4).is_none());
+    }
 
     #[test]
     fn exact_id_is_distinct_from_a_partial_course_number() {

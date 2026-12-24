@@ -13,6 +13,7 @@ mod timetable;
 use crate::{
     catalog::{Catalog, Filter, Rounds},
     client::Client,
+    mirror::Mirror,
 };
 use course_election_core::protocol::{IntentView, LogEvent, Status};
 use dialogs::Dialog;
@@ -51,6 +52,8 @@ struct Browser {
     scroll: UniformListScrollHandle,
     generation: u64,
     loading: bool,
+    syncing_rounds: bool,
+    syncing_catalog: bool,
 }
 
 impl Browser {
@@ -102,6 +105,7 @@ impl Browser {
 
 #[derive(Default)]
 struct Service {
+    instance_id: Option<u64>,
     status: Option<Status>,
     disconnected: Option<String>,
     jobs: Vec<IntentView>,
@@ -148,6 +152,7 @@ impl Service {
 
 pub struct Desk {
     client: Client,
+    mirror: Mirror,
     focus: FocusHandle,
     overlay: FocusHandle,
     page: Page,
@@ -162,7 +167,12 @@ pub struct Desk {
 }
 
 impl Desk {
-    pub fn new(client: Client, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        client: Client,
+        mirror: Mirror,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| {
             InputState::new(window, cx).placeholder("搜索课程、课程序号、教师或教学班 ID")
         });
@@ -178,6 +188,7 @@ impl Desk {
         focus.focus(window, cx);
         let mut desk = Self {
             client,
+            mirror,
             focus,
             overlay: cx.focus_handle(),
             search,

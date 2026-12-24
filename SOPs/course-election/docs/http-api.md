@@ -4,7 +4,7 @@
 
 每个数据目录只有一个服务实例（由 `cache/runtime/daemon.lock` 保证）。服务默认监听 `127.0.0.1:4150`，可通过 `--listen` 指定内网/组网地址（如 `--listen 0.0.0.0:4150` 或 Tailscale/WireGuard IP）。所有请求都是 `POST /v1/command`，请求体为 JSON。
 
-> 接口本身不做应用层加密与鉴权，请仅在回环地址或受防火墙保护的私密组网（如 Tailscale/WireGuard/SSH 隧道）中暴露端口。
+> 接口使用明文 HTTP，不校验调用者身份。回环地址限制连接来源，但同一主机上的其他用户也可能访问端口并执行选退课。`cache/runtime/` 的 `0700` 权限不能限制 TCP 请求。多用户主机请隔离网络访问，跨机访问请使用受防火墙保护的私密组网或 SSH 隧道。
 
 ```bash
 # 默认本机 4150 端口；连接远程 daemon 时替换为 http://<远程IP>:4150
@@ -29,7 +29,7 @@ course_rpc '{"command":"maintenance","op":"login"}'
 course_rpc '{"command":"maintenance","op":"sync_profiles"}'
 ```
 
-`login` 只发送登录信号，daemon 从启动时指定的 `--credentials` 文件及自身环境中读取凭据。不要把密码、TOTP 密钥或 API key 放进 HTTP 请求。成功返回 `{"type":"logged_in"}`。登录会重置旧会话，进入其他轮次会结束旧轮次的等待任务。先检查 `status` 和 `jobs`，避免打断其他客户端的操作。
+`login` 只发送登录信号，daemon 从启动时指定的 `--credentials` 文件及自身环境中读取凭据。不要把密码、TOTP 密钥或 API key 放进 HTTP 请求。成功返回 `{"type":"logged_in"}`。登录会重置旧会话。每次 `use_profile` 都会结束此前任务的等待和重试，即使再次进入同一轮次。已发出的请求会记录实际结果。同步课程、同步已选不会取消任务。先检查 `status` 和 `jobs`，避免打断其他客户端的操作。
 
 从 `sync_profiles` 返回数组的 `profileId` 选择轮次。下例的轮次和教学班 ID 都需要换成实际值。
 
@@ -46,7 +46,9 @@ course_rpc '{"command":"maintenance","op":"sync_selected"}'
 | `use_profile` | `id` 为数字字符串 | `profile_in_use`，包含 `profile` |
 | `sync_courses` | 无 | `courses_synced`，包含教学班数 `courses`、可空的名额记录数 `counts`、是否沿用旧名额 `counts_from_cache` |
 | `sync_selected` | 无 | `selected`，包含 `profile`、`at_ms` 和以教学班 ID 为键的 `selected` 布尔表 |
-| `export_schedule` | `semester` 为学期 ID 字符串 | `schedule`，包含 `semester` 和 `html` |
+| `export_schedule` | `semester` 为数字学期 ID 字符串 | `schedule`，包含 `semester` 和 `html` |
+
+维护操作之间按顺序执行。课表导出期间仍可登记、取消任务，已设定的定时任务也会照常调度。
 
 ## 查询课程、轮次与课表
 
@@ -84,7 +86,9 @@ course_rpc '{"command":"catalog","profile":"3113"}' \
 
 ## 监控与提交
 
-`add` 需要 `spec` 和布尔值 `wait`。建议传入预期轮次 `profile`，若已被其他客户端切换，服务会在登记前拒绝。旧脚本省略该字段时仍使用服务当前轮次。`spec.lesson` 可传教学班 ID 字符串，或能在当前目录唯一匹配的完整课程名。同一轮次、同一教学班只允许一个运行中的任务。多个不同教学班的提交会在同一会话下并发发出。
+`add` 需要 `spec` 和布尔值 `wait`。建议传入预期轮次 `profile`，若已被其他客户端切换，服务会在登记前拒绝。旧脚本省略该字段时仍使用服务当前轮次。`spec.lesson` 可传教学班 ID 字符串，或能在当前目录唯一匹配的完整课程名。按名称查询时，服务会核对缓存所属轮次。如果从查询开始到登记前切换过轮次，即使切回原轮次，服务也会返回 HTTP 409。请核对轮次和课程后重新提交。
+
+同一轮次、同一教学班只允许一个运行中的任务。多个不同教学班的提交会在同一会话下并发发出。
 
 下面的监控**只观察，不提交**。所有监控共用一个名额轮询器，只处理开始等待后的新读数。`timeout_ms` 为 0 表示持续等待。
 
@@ -122,8 +126,8 @@ course_rpc '{"command":"jobs"}'
 
 | 请求体 | 返回 |
 | --- | --- |
-| `{"command":"poll","since_log":0}` | `poll`，单次聚合返回 `status`、`jobs`、序号大于 `since_log` 的增量 `logs` 及 `latest_log` |
-| `{"command":"rounds"}` | `rounds`，daemon 缓存的 `channels` 与 `cached` 轮次 ID 列表 |
+| `{"command":"poll","since_instance":0,"since_log":0,"view_profile":"3113"}` | `poll`，单次聚合返回 `instance_id`、`status`、`jobs`、增量或重置后的 `logs`（含 `logs_reset` 与 `latest_log`）及 `versions`（轮次与目标 profile 的内存缓存时间戳，零磁盘 I/O）；字段均可省略 |
+| `{"command":"rounds"}` | `rounds`，daemon 缓存的 `channels`、同步时间 `channels_at_ms` 与 `cached` 轮次 ID 列表 |
 | `{"command":"catalog","profile":"3113"}` | `catalog`，按需返回 `mapping`/`counts`/`selected` 及各自时间戳（可附 `since_mapping_ms`/`since_counts_ms`/`since_selected_ms` 跳过未变快照） |
 | `{"command":"status"}` | `status`，本地登录记录、当前轮次、页面就绪状态、名额读取时间和错误、运行任务数 |
 | `{"command":"jobs"}` | `jobs`，运行中的任务数组 |

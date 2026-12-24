@@ -1,5 +1,6 @@
 mod catalog;
 mod client;
+mod mirror;
 mod plan;
 mod semester;
 mod ui;
@@ -19,7 +20,7 @@ struct Args {
     /// 选课服务地址，如 http://127.0.0.1:4150 或 100.64.0.10:4150（未指定时读 COURSE_ELECTION_SERVER）
     #[arg(long)]
     server: Option<String>,
-    /// 本地离线缓存与默认课表导出目录
+    /// 默认课表导出目录（离线缓存独立存放于 XDG 缓存目录）
     #[arg(long, default_value = ".")]
     data_dir: PathBuf,
 }
@@ -30,7 +31,6 @@ fn main() -> Result<()> {
         .server
         .or_else(|| std::env::var("COURSE_ELECTION_SERVER").ok())
         .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
-    let server = client::normalize_server(&raw_server)?;
     std::env::set_current_dir(&args.data_dir)
         .with_context(|| format!("无法打开数据目录 {}", args.data_dir.display()))?;
     #[cfg(target_os = "linux")]
@@ -45,7 +45,8 @@ fn main() -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let client = client::Client::new(runtime.handle().clone(), server)?;
+    let client = client::Client::new(runtime.handle().clone(), raw_server)?;
+    let mirror = mirror::Mirror::new(client.server())?;
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
@@ -71,7 +72,7 @@ fn main() -> Result<()> {
                     ..Default::default()
                 },
                 cx,
-                move |window, cx| cx.new(|cx| ui::Desk::new(client, window, cx)),
+                move |window, cx| cx.new(|cx| ui::Desk::new(client, mirror, window, cx)),
             )
             .detach_and_log_err(cx);
             cx.activate(true);

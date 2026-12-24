@@ -9,7 +9,7 @@ use gpui_kit::{Context, Div, Entity, Window, prelude::*, px, rgb};
 impl Desk {
     pub(super) fn service_panel(&self, cx: &Context<Self>) -> Div {
         let service = &self.service;
-        let server = self.client.server().to_string();
+        let server = self.client.server();
         let directory = std::env::current_dir()
             .unwrap_or_default()
             .display()
@@ -20,47 +20,67 @@ impl Desk {
                 col()
                     .gap(px(4.))
                     .child(label("服务地址", 13., MUTED))
-                    .child(mono(server, 14., INK)),
+                    .child(label(server.to_owned(), 14., INK)),
             )
             .child(
                 col()
                     .gap(px(4.))
-                    .child(label("本地目录（离线缓存与导出）", 13., MUTED))
+                    .child(label("离线缓存", 13., MUTED))
+                    .child(label(
+                        self.mirror.files.root.display().to_string(),
+                        14.,
+                        INK,
+                    )),
+            )
+            .child(
+                col()
+                    .gap(px(4.))
+                    .child(label("课表导出目录", 13., MUTED))
                     .child(label(directory.clone(), 14., INK)),
             );
         if !service.online() {
-            // A Nix build or a local Cargo build need not have been added to PATH.
-            let binary = std::env::current_exe()
-                .ok()
-                .map(|path| path.with_file_name("course-electiond"))
-                .filter(|path| path.is_file())
-                .map_or_else(
-                    || "course-electiond".into(),
-                    |path| shell_quote(&path.display().to_string()),
-                );
-            let command = format!(
-                "{binary} --listen 127.0.0.1:4150 --data-dir {}",
-                shell_quote(&directory)
-            );
-            return body
-                .child(bold("正在离线浏览", 19., INK))
-                .child(label(
-                    "请启动选课服务，或通过 --server 指向远程服务地址。客户端会自动重连，凭据仅由服务端读取。",
+            body = body.child(bold("正在离线浏览", 19., INK));
+            let command = crate::client::local_listener(server).map(|listen| {
+                let binary = std::env::current_exe()
+                    .ok()
+                    .map(|path| path.with_file_name("course-electiond"))
+                    .filter(|path| path.is_file())
+                    .map_or_else(
+                        || "course-electiond".into(),
+                        |path| shell_quote(&path.display().to_string()),
+                    );
+                format!(
+                    "{binary} --listen {listen} --data-dir {}",
+                    shell_quote(&directory)
+                )
+            });
+            if let Some(command) = &command {
+                body = body
+                    .child(label(
+                        "请启动本机选课服务。客户端会自动重连，凭据仅由服务端读取。",
+                        15.,
+                        MUTED,
+                    ))
+                    .child(mono(command.clone(), 13., INK).bg(rgb(TINT)).p(px(12.)));
+            } else {
+                body = body.child(label(
+                    "请检查服务地址、网络连接及服务端运行状态。客户端会自动重连。",
                     15.,
                     MUTED,
-                ))
-                .child(mono(command.clone(), 13., INK).bg(rgb(TINT)).p(px(12.)))
+                ));
+            }
+            return body
                 .when_some(service.disconnected.as_ref(), |p, reason| {
                     p.child(label(reason.clone(), 13., MUTED))
                 })
                 .child(
                     row()
                         .gap(px(12.))
-                        .child(
-                            action("copy-start", "复制命令", Tone::Outline).on_click(
+                        .when_some(command, |row, command| {
+                            row.child(action("copy-start", "复制命令", Tone::Outline).on_click(
                                 cx.listener(move |this, _, _, cx| this.copy(&command, cx)),
-                            ),
-                        )
+                            ))
+                        })
                         .child(
                             action("reconnect", "重新连接", Tone::Primary)
                                 .flex_1()

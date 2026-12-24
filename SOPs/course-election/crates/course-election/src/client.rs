@@ -5,6 +5,7 @@ use course_election_core::protocol::{
 };
 use std::{
     io::Write,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -32,7 +33,29 @@ pub fn normalize_server(input: &str) -> Result<String> {
         matches!(url.scheme(), "http" | "https") && url.host().is_some(),
         "服务地址必须是 http:// 或 https:// 地址"
     );
+    ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "服务地址不能包含凭据、查询参数或片段"
+    );
     Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Only a plain HTTP loopback endpoint can be started with a local daemon command.
+pub fn local_listener(server: &str) -> Option<SocketAddr> {
+    let url = reqwest::Url::parse(server).ok()?;
+    if url.scheme() != "http" || url.path() != "/" {
+        return None;
+    }
+    let host = url.host_str()?;
+    let ip = match host {
+        "localhost" => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        _ => host.trim_matches(['[', ']']).parse().ok()?,
+    };
+    let port = url.port_or_known_default()?;
+    (ip.is_loopback() && port != 0).then(|| SocketAddr::new(ip, port))
 }
 
 impl Client {
@@ -43,6 +66,7 @@ impl Client {
             .no_proxy()
             .tcp_nodelay(true)
             .tcp_keepalive(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()?;
         Ok(Self {
@@ -91,8 +115,20 @@ impl Client {
         async move { task.await.context("后台请求意外终止")? }
     }
 
-    pub async fn poll(&self, since_log: u64) -> Result<PollSnapshot> {
-        let Response::Poll(snapshot) = self.send(Command::Poll { since_log }).await? else {
+    pub async fn poll(
+        &self,
+        since_instance: u64,
+        since_log: u64,
+        view_profile: Option<String>,
+    ) -> Result<PollSnapshot> {
+        let Response::Poll(snapshot) = self
+            .send(Command::Poll {
+                since_instance,
+                since_log,
+                view_profile,
+            })
+            .await?
+        else {
             bail!("无法读取服务状态");
         };
         Ok(snapshot)
@@ -181,6 +217,59 @@ mod tests {
         );
         assert!(normalize_server("").is_err());
         assert!(normalize_server("ftp://127.0.0.1:4150").is_err());
+        for invalid in [
+            "http://user@localhost",
+            "localhost:4150?x",
+            "localhost:4150#section",
+        ] {
+            assert!(normalize_server(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn start_command_is_only_available_for_compatible_loopback_servers() {
+        for (address, expected) in [
+            ("localhost:5200", "127.0.0.1:5200"),
+            ("127.0.0.2:4151", "127.0.0.2:4151"),
+            ("[::1]:5000", "[::1]:5000"),
+        ] {
+            assert_eq!(
+                local_listener(&normalize_server(address).unwrap())
+                    .unwrap()
+                    .to_string(),
+                expected
+            );
+        }
+        for address in [
+            "https://localhost",
+            "http://localhost/proxy",
+            "http://100.64.0.1",
+            "http://0.0.0.0:4150",
+        ] {
+            assert_eq!(local_listener(address), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn standalone_client_initiates_tls_for_https() {
+        use tokio::{io::AsyncReadExt, net::TcpListener, time::timeout};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("https://{}", listener.local_addr().unwrap());
+        let client = Client::new(Handle::current(), server).unwrap();
+        let poll = client.send(Command::Poll {
+            since_instance: 0,
+            since_log: 0,
+            view_profile: None,
+        });
+        let (mut socket, _) = timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut first_byte = [0];
+        socket.read_exact(&mut first_byte).await.unwrap();
+        assert_eq!(first_byte, [0x16]); // TLS handshake record
+        drop(socket);
+        assert!(poll.await.is_err());
     }
 
     #[test]

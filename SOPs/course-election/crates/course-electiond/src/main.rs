@@ -4,9 +4,11 @@ mod http;
 mod parser;
 mod runtime;
 mod session_cache;
-mod support;
 
-use std::process::ExitCode;
+use course_election_core::cache::Cache;
+use std::{process::ExitCode, sync::LazyLock};
+
+static CACHE: LazyLock<Cache> = LazyLock::new(|| Cache::new("cache"));
 
 #[tokio::main]
 async fn main() -> ExitCode {

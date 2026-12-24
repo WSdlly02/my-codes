@@ -50,8 +50,8 @@
 2. **并行静态资源预热（`T - 5s`）**
    - 定时 `Fire` 在触发前 5 秒并行发送多条 `HEAD /shmtu/static/scripts/history/json2.js`（0 字节、2s 超时），提前建立并保温多条 TCP+TLS 1.3 连接，不消耗 Tomcat 业务线程，也不会轮换 `elecSessionTime`。
 3. **同会话并发提交，消除队头阻塞**
-   - `Executor` 仅串行处理页面/会话变更（`defaultPage`、登录、切轮次）；验证页面就绪后直接克隆不可变 `Submitter` 并发 `tokio::spawn` 发出 `batchOperator` POST。
-   - 同时到点的 3 门课在同一毫秒并发入队 Tomcat FIFO 队首，而不是串行等待 15s + 15s。
+   - `Executor` 串行处理页面和会话变更。页面就绪后，执行器用 `JoinSet` 跟踪并发的 `batchOperator` 请求，按发起请求时的轮次和页面版本处理响应。
+   - 同时到点的任务可以并发发出。实际到达时间和处理顺序取决于网络与服务端调度。
    - 若多门课同时遇到页面过期，首个请求在 `Executor` 中重新加载 `defaultPage` 后，其余排队提交直接复用新 `elecSessionTime` 并发扇出，避免重复刷 `defaultPage`。
 4. **移除跨网络 I/O 的 `RwLock` 阻塞**
    - 名额轮询 `CountReader` 单独设 10s 超时，改用单调 `generation` 校验丢弃切轮次前的过期读数，彻底消除慢名额查询阻塞 `use_profile` / 页面重建长达 60s 的风险。
