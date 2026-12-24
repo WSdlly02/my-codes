@@ -10,10 +10,10 @@
 
 ### NixOS
 
-[包定义](../../Nix/pkgs/course-election.nix) 同时安装两个程序、应用菜单入口和图标。在当前工作树直接构建，使用本机的 `<nixpkgs>`。
+[包定义](../../Nix/course-election.nix) 同时安装两个程序、应用菜单入口和图标。在当前工作树直接构建，使用本机的 `<nixpkgs>`。
 
 ```bash
-nix-build --expr 'let pkgs = import <nixpkgs> {}; in (import ../../Nix/pkgs { inherit pkgs; }).course-election'
+nix-build --expr 'let pkgs = import <nixpkgs> {}; in (import ../../Nix { inherit pkgs; }).course-election'
 bin="$PWD/result/bin"
 ```
 

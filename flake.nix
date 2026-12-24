@@ -32,13 +32,13 @@
           // config;
           overlays = [ inputs.self.overlays.default ] ++ overlays;
         };
-      overlays.default = final: _prev: import ./Nix/pkgs { pkgs = final; };
+      overlays.default = final: _prev: import ./Nix { pkgs = final; };
     }
     // forExposedSystems (
       system:
       let
         pkgs = pkgs' { inherit system; };
-        exposedPackages = import ./Nix/pkgs { inherit pkgs; };
+        exposedPackages = import ./Nix { inherit pkgs; };
       in
       {
         devShells."${system}" = { };

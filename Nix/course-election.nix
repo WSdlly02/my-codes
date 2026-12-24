@@ -1,5 +1,6 @@
 {
   lib,
+  cacert,
   buildRustPackage,
   copyDesktopItems,
   makeDesktopItem,
@@ -15,7 +16,7 @@
 }:
 
 let
-  root = ../../SOPs/course-election;
+  root = ../SOPs/course-election;
   manifest = fromTOML (builtins.readFile (root + "/Cargo.toml"));
 in
 buildRustPackage {
@@ -46,7 +47,9 @@ buildRustPackage {
     libxkbcommon
     libxcb
   ];
-
+  preCheck = ''
+    export SSL_CERT_FILE=${cacert}/etc/ssl/certs/ca-bundle.crt
+  '';
   desktopItems = [
     (makeDesktopItem {
       name = "course-election";
