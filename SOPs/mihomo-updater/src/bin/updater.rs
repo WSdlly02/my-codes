@@ -1,7 +1,6 @@
 use std::{env, path::Path, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use futures::future::join_all;
 use reqwest::Client;
 use time::{OffsetDateTime, format_description::FormatItem, macros::format_description};
 use tokio::{fs, process::Command};
@@ -14,36 +13,6 @@ const LOCAL_CONFIG: &str = "/home/wsdlly02/.config/mihomo/config.yaml";
 const BACKUP_CONFIG: &str = "/home/wsdlly02/Disks/Files/mihomo-config.yaml";
 const SERVICE_NAME: &str = "mihomo.service";
 const RESOLVER_URL: &str = "http://127.0.0.1:8088/config/full";
-
-const DB_SOURCES: &[DBSource] = &[
-    DBSource {
-        name: "geoip",
-        url: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip-lite.dat",
-        filename: "geoip-lite.dat",
-    },
-    DBSource {
-        name: "geosite",
-        url: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geosite.dat",
-        filename: "geosite.dat",
-    },
-    DBSource {
-        name: "mmdb",
-        url: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.metadb",
-        filename: "geoip.metadb",
-    },
-    DBSource {
-        name: "asn",
-        url: "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/GeoLite2-ASN.mmdb",
-        filename: "GeoLite2-ASN.mmdb",
-    },
-];
-
-#[derive(Clone, Copy)]
-struct DBSource {
-    name: &'static str,
-    url: &'static str,
-    filename: &'static str,
-}
 
 struct Args {
     access_token: String,
@@ -88,20 +57,7 @@ async fn main() -> Result<()> {
     write_atomic(Path::new(BACKUP_CONFIG), &remote_data).await?;
     println!("Config and backup saved");
 
-    // 4. Download databases in parallel
-    println!("[db] Checking for database updates...");
-    let download_tasks = DB_SOURCES
-        .iter()
-        .map(|source| download_data(&client, source));
-
-    for outcome in join_all(download_tasks).await {
-        if let Err(err) = outcome {
-            eprintln!("Warning: database update failed: {err:#}");
-        }
-    }
-    println!("All databases updated");
-
-    // 5. Restart Service
+    // 4. Restart Service
     println!("[service] Restarting Mihomo Service...");
     restart_service().await?;
 
@@ -178,39 +134,6 @@ async fn backup_existing_config() -> Result<()> {
             .with_context(|| format!("failed to backup config to {backup_path}"))?;
     }
 
-    Ok(())
-}
-
-async fn download_data(client: &Client, source: &DBSource) -> Result<()> {
-    let dst = Path::new(MIHOMO_DIR).join(source.filename);
-    let response = client
-        .get(source.url)
-        .header(reqwest::header::USER_AGENT, "Clash/Meta")
-        .send()
-        .await
-        .with_context(|| format!("request failed for {}", source.name))?;
-
-    let status = response.status();
-    if !status.is_success() {
-        bail!("bad status for {}: {status}", source.name);
-    }
-
-    let data = response
-        .bytes()
-        .await
-        .map(|bytes| bytes.to_vec())
-        .with_context(|| format!("failed to read body for {}", source.name))?;
-
-    if data.len() < 100 {
-        bail!(
-            "downloaded data too short for {}: {}",
-            source.name,
-            data.len()
-        );
-    }
-
-    write_atomic(&dst, &data).await?;
-    println!("Downloaded: {}", source.filename);
     Ok(())
 }
 

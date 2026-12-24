@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{net::IpAddr, path::PathBuf};
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -20,7 +20,7 @@ pub struct ResolverConfig {
 #[derive(Debug)]
 pub struct VpsConfig {
     pub(super) groups: Box<[String]>,
-    pub(super) direct_rule: bool,
+    pub(super) direct_rule_ip: Option<IpAddr>,
     pub(super) rules: Box<[String]>,
     pub(super) proxy: Map<String, Value>,
 }
@@ -42,8 +42,8 @@ impl VpsConfig {
         self.proxy_get("name")
     }
 
-    pub fn direct_rule_server_ip(&self) -> Option<&str> {
-        self.direct_rule.then(|| self.proxy_get("server"))
+    pub fn direct_rule_server_ip(&self) -> Option<IpAddr> {
+        self.direct_rule_ip
     }
 
     fn proxy_get(&self, field: &str) -> &str {

@@ -23,6 +23,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tracing::{error, info, warn};
+use tracing_subscriber::EnvFilter;
 
 const REMOTE_CONFIG_CACHE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60); // 7 days
 
@@ -68,6 +69,12 @@ where
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
     // Fail at startup instead of reporting a misleading remote-cache error on the first request.
     ensure_yq_available().await?;
 
@@ -302,6 +309,7 @@ async fn fetch_url(client: &Client, target: &str) -> Result<Vec<u8>> {
         .header(reqwest::header::USER_AGENT, "Clash/Meta")
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("airport config request failed")?;
 
     let status = response.status();
@@ -313,6 +321,7 @@ async fn fetch_url(client: &Client, target: &str) -> Result<Vec<u8>> {
         .bytes()
         .await
         .map(|bytes| bytes.to_vec())
+        .map_err(reqwest::Error::without_url)
         .context("failed to read airport config response body")
 }
 

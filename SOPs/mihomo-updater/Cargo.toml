@@ -37,6 +37,7 @@ tokio = {
 }
 toml = "1.2"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 
 [profile.release]

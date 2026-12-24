@@ -63,7 +63,10 @@ impl ResolverConfig {
                 self.vps_configs
                     .iter()
                     .filter_map(VpsConfig::direct_rule_server_ip)
-                    .map(|ip| format!("IP-CIDR,{ip}/32,DIRECT,no-resolve")),
+                    .map(|ip| match ip {
+                        IpAddr::V4(ip) => format!("IP-CIDR,{ip}/32,DIRECT,no-resolve"),
+                        IpAddr::V6(ip) => format!("IP-CIDR6,{ip}/128,DIRECT,no-resolve"),
+                    }),
             )
             .chain(
                 self.vps_configs
@@ -137,16 +140,16 @@ fn load_vps_configs(dir: &Path) -> Result<Box<[VpsConfig]>> {
 
             let proxy = parse_proxy_json_obj(&raw, &path)?;
             let name = proxy_get(&proxy, "name", &raw.id, &path)?.to_string();
-            if raw.direct_rule {
+            let direct_rule_ip = if raw.direct_rule {
                 let server = proxy_get(&proxy, "server", &raw.id, &path)?;
-                if server.parse::<IpAddr>().is_err() {
-                    bail!(
-                        "VPS `{}` has direct-rule = true but proxy-json.server is not an IP address in {}",
-                        raw.id,
-                        path.display()
-                    );
-                }
-            }
+                Some(server.parse::<IpAddr>().with_context(|| format!(
+                    "VPS `{}` has direct-rule = true but proxy-json.server is not an IP address in {}",
+                    raw.id,
+                    path.display()
+                ))?)
+            } else {
+                None
+            };
 
             validate_vps_metadata(&raw, &path)?;
             if !ids.insert(raw.id.clone()) {
@@ -162,7 +165,7 @@ fn load_vps_configs(dir: &Path) -> Result<Box<[VpsConfig]>> {
 
             configs.push(VpsConfig {
                 groups: raw.groups,
-                direct_rule: raw.direct_rule,
+                direct_rule_ip,
                 rules: raw.rules,
                 proxy,
             });
@@ -285,7 +288,10 @@ mod tests {
         assert_eq!(vps_configs[0].name(), "JP ByteVirt VPS");
         assert_eq!(vps_configs[0].proxy()["server"], "203.0.113.10");
         assert_eq!(vps_configs[0].groups(), ["日本", "自动", "手动"]);
-        assert_eq!(vps_configs[0].direct_rule_server_ip(), Some("203.0.113.10"));
+        assert_eq!(
+            vps_configs[0].direct_rule_server_ip(),
+            Some(IpAddr::from([203, 0, 113, 10]))
+        );
         assert!(vps_configs[0].rules().is_empty());
 
         let config = ResolverConfig {
@@ -308,6 +314,41 @@ mod tests {
         let group_map = config.auto_group_map();
         assert_eq!(group_map["日本"].len(), 1);
         assert_eq!(group_map["日本"][0], "JP ByteVirt VPS");
+    }
+
+    #[test]
+    fn direct_rules_target_single_ipv4_and_ipv6_hosts() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut toml = String::from("version = 2\n");
+        for server in ["192.0.2.1", "2001:db8::1234"] {
+            toml.push_str(&format!(
+                r#"
+[[vps]]
+id = "{server}"
+enabled = true
+direct-rule = true
+groups = ["手动"]
+proxy-json = '{{"name":"{server}","server":"{server}"}}'
+"#
+            ));
+        }
+        fs::write(directory.path().join("hosts.toml"), toml).unwrap();
+        let config = ResolverConfig {
+            airport_url: String::new(),
+            origin_config_path: String::new(),
+            access_token: String::new(),
+            port: 0,
+            cache_dir: PathBuf::new(),
+            acl4ssr_config_path: PathBuf::new(),
+            vps_configs: load_vps_configs(directory.path()).unwrap(),
+        };
+        assert_eq!(
+            &config.custom_rules()[BASE_CUSTOM_RULES.len()..],
+            [
+                "IP-CIDR,192.0.2.1/32,DIRECT,no-resolve",
+                "IP-CIDR6,2001:db8::1234/128,DIRECT,no-resolve",
+            ]
+        );
     }
 
     #[test]
