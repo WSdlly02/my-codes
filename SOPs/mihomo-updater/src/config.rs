@@ -19,7 +19,11 @@ const BASE_CUSTOM_RULES: [&str; 3] = [
 
 impl ResolverConfig {
     pub fn load() -> Result<Self> {
-        let airport_url = load_env_required("AIRPORT_URL")?;
+        let airport_url = match env::var("AIRPORT_URL") {
+            Ok(url) => (!url.trim().is_empty()).then_some(url),
+            Err(env::VarError::NotPresent) => None,
+            Err(env::VarError::NotUnicode(_)) => bail!("AIRPORT_URL must be valid UTF-8"),
+        };
         let origin_config_path = load_env_required("ORIGIN_CONFIG_PATH")?;
         let access_token = load_env_required("ACCESS_TOKEN")?;
         let vps_configs_dir = PathBuf::from(load_env_required("VPS_CONFIGS_DIR")?);
@@ -295,7 +299,7 @@ mod tests {
         assert!(vps_configs[0].rules().is_empty());
 
         let config = ResolverConfig {
-            airport_url: String::new(),
+            airport_url: None,
             origin_config_path: String::new(),
             access_token: String::new(),
             port: 0,
@@ -334,7 +338,7 @@ proxy-json = '{{"name":"{server}","server":"{server}"}}'
         }
         fs::write(directory.path().join("hosts.toml"), toml).unwrap();
         let config = ResolverConfig {
-            airport_url: String::new(),
+            airport_url: None,
             origin_config_path: String::new(),
             access_token: String::new(),
             port: 0,
@@ -384,7 +388,7 @@ proxy-json = '{{"name":"{id}"}}'
                 entry("second", true, r#""DOMAIN,second.example,DIRECT""#)),
         ).unwrap();
         let config = ResolverConfig {
-            airport_url: String::new(),
+            airport_url: None,
             origin_config_path: String::new(),
             access_token: String::new(),
             port: 0,

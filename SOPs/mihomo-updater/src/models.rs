@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 /// 解析器配置和相关数据模型
 #[derive(Debug)]
 pub struct ResolverConfig {
-    pub airport_url: String,          // 机场订阅链接
+    pub airport_url: Option<String>,  // 未设置或留空时仅使用自建 VPS
     pub origin_config_path: String,   // 原始配置文件路径
     pub access_token: String,         // 访问令牌
     pub port: u16,                    // 端口号

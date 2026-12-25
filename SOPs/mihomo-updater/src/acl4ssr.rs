@@ -164,6 +164,14 @@ impl Acl4SsrConfig {
             }
         }
 
+        // Without a subscription, avoid adding DIRECT to groups populated by local VPS nodes.
+        if airport_node_names.is_empty() {
+            for group in &mut groups {
+                if group.proxies.is_empty() {
+                    group.proxies = Box::new(["DIRECT".to_string()]);
+                }
+            }
+        }
         Ok(groups.into_boxed_slice())
     }
 
@@ -325,7 +333,7 @@ fn render_group(spec: &GroupSpec, airport_node_names: &[String]) -> RenderedProx
             }
         }
     }
-    if proxies.is_empty() {
+    if !airport_node_names.is_empty() && proxies.is_empty() {
         proxies.push("DIRECT".to_string());
     }
 
@@ -449,6 +457,24 @@ custom_proxy_group=Auto`url-test`(HK|Hong Kong)`https://example.com/204`300,,50
             serde_json::json!(["JP Local VPS", "HK Airport"])
         );
         assert_eq!(json[1]["tolerance"], 50);
+    }
+
+    #[test]
+    fn local_only_groups_fall_back_to_direct_only_when_still_empty() {
+        let config = Acl4SsrConfig::parse(CONFIG).unwrap();
+        let local = HashMap::from([("Auto".to_string(), Box::from(["VPS".to_string()]))]);
+        let groups = config.render_groups(&[], local.clone()).unwrap();
+        assert_eq!(groups[0].proxies.as_ref(), ["Auto"]);
+        assert_eq!(groups[1].proxies.as_ref(), ["VPS"]);
+
+        let empty = config.render_groups(&[], HashMap::new()).unwrap();
+        assert_eq!(empty[1].proxies.as_ref(), ["DIRECT"]);
+
+        // Keep the existing fallback order when the subscription has no matching node.
+        let subscribed = config
+            .render_groups(&["US Airport".to_string()], local)
+            .unwrap();
+        assert_eq!(subscribed[1].proxies.as_ref(), ["VPS", "DIRECT"]);
     }
 
     #[test]

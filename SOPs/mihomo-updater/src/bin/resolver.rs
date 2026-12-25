@@ -211,10 +211,14 @@ fn config_response(body: Vec<u8>) -> Response {
 }
 
 async fn generate_config(state: &AppState) -> Result<Vec<u8>> {
-    let airport_config = fetch_airport_config_with_fallback(state).await?;
-
-    // ACL4SSR only needs names for regex group matching. Node fields stay untouched in YAML.
-    let airport_node_names = extract_airport_node_names(&airport_config).await?;
+    let (airport_config, airport_node_names) = match &state.resolver_config.airport_url {
+        Some(url) => {
+            let config = fetch_airport_config_with_fallback(state, url).await?;
+            let names = extract_airport_node_names(&config).await?;
+            (Some(config), names)
+        }
+        None => (None, Box::default()),
+    };
 
     // Render proxy groups
     // Example: { "name": "ACL4SSR Group", "type": "select", "proxies": ["Airport Hysteria2", "HongKong V2Ray"] }
@@ -241,14 +245,17 @@ async fn generate_config(state: &AppState) -> Result<Vec<u8>> {
     };
     let sections =
         serde_json::to_vec(&sections).context("failed to serialize generated sections")?;
-    merge_generated_sections(&airport_config, &sections).await
+    match airport_config {
+        Some(config) => merge_generated_sections(&config, &sections).await,
+        None => Ok(sections),
+    }
 }
 
-async fn fetch_airport_config_with_fallback(state: &AppState) -> Result<Vec<u8>> {
+async fn fetch_airport_config_with_fallback(state: &AppState, url: &str) -> Result<Vec<u8>> {
     info!("fetching airport config");
 
     // Invalid upstream YAML must never replace a previously usable cache entry.
-    let upstream = match fetch_url(&state.client, &state.resolver_config.airport_url).await {
+    let upstream = match fetch_url(&state.client, url).await {
         Ok(bytes) => match extract_airport_node_names(&bytes).await {
             Ok(_) => Ok(bytes),
             Err(error) => Err(error).context("airport config validation failed"),
@@ -256,15 +263,7 @@ async fn fetch_airport_config_with_fallback(state: &AppState) -> Result<Vec<u8>>
         Err(error) => Err(error),
     };
 
-    state
-        .cache
-        .resolve(
-            "airport",
-            "yaml",
-            &state.resolver_config.airport_url,
-            upstream,
-        )
-        .await
+    state.cache.resolve("airport", "yaml", url, upstream).await
 }
 
 /// Extracts the names of all airport nodes from the config, for ACL4SSR group matching.
