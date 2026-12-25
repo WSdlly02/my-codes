@@ -1,7 +1,7 @@
 { pkgs }:
 with pkgs;
 {
-  course-election = rustPackages_1_100.rustPlatform.callPackage ./course-election.nix { };
+  course-election = rustPlatform.callPackage ./course-election.nix { };
   epson-maintenance = rustPlatform.callPackage ./epson-maintenance.nix { };
   mail-watch = rustPlatform.callPackage ./mail-watch.nix { };
 
